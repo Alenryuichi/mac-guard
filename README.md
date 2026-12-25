@@ -9,6 +9,8 @@
   </p>
 
   <p>
+    <a href="https://github.com/Alenryuichi/mac-guard/actions/workflows/ci.yml"><img src="https://github.com/Alenryuichi/mac-guard/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="https://github.com/Alenryuichi/mac-guard/releases/latest"><img src="https://img.shields.io/github/v/release/Alenryuichi/mac-guard?label=Release&color=0969DA" alt="Latest Release" /></a>
     <a href="https://www.apple.com/macos/"><img src="https://img.shields.io/badge/macOS-13%2B-000000?logo=apple&logoColor=white" alt="macOS 13+" /></a>
     <a href="https://swift.org/"><img src="https://img.shields.io/badge/Swift-5.9%2B-F05138?logo=swift&logoColor=white" alt="Swift 5.9+" /></a>
     <a href="#architecture--security"><img src="https://img.shields.io/badge/dependencies-0-2EA043" alt="Zero Dependencies" /></a>
@@ -60,9 +62,16 @@ mac-guard/
 ├── Package.swift
 ├── Makefile
 ├── LICENSE
+├── SECURITY.md
+├── CHANGELOG.md
+├── CONTRIBUTING.md
 ├── README.md
 ├── README.zh-CN.md
-├── .github/workflows/ci.yml                 # macOS CI: bash -n, swift test, package & artifact upload
+├── .github/
+│   ├── workflows/
+│   │   ├── ci.yml                           # macOS CI: bash -n, swift test, Universal package
+│   │   └── release.yml                      # Tag release: Universal zip + SHA256SUMS + GitHub Release
+│   └── ISSUE_TEMPLATE/                      # Structured bug report & feature request forms
 ├── assets/
 │   ├── AppIconSource.png                    # Master 1024x1024 icon artwork (Braun 24/7 split-flap motif)
 │   ├── AppIconPreview.png                   # Rendered macOS HIG squircle icon preview
@@ -100,31 +109,50 @@ mac-guard/
 - **Anti-flap daemon restarts**: Before restarting an oversized `fseventsd` / `mds` / `mds_stores` process, the watchdog re-samples after a recheck delay and enforces a configurable per-daemon cooldown window.
 - **Clean sleep assertion release**: `KeepAwakeController` releases all power assertions cleanly when switching modes, falling below battery floor, or quitting MacGuard.
 
+See [SECURITY.md](SECURITY.md) for the complete privilege boundary table, host file inventory, and standalone CLI uninstall steps.
+
 ## Requirements
 
-- **macOS 13.0 (Ventura)** or later (Apple Silicon & Intel)
-- **Swift 5.9+** (Xcode 15+ or matching Command Line Tools)
+- **macOS 13.0 (Ventura)** or later (Apple Silicon & Intel Universal)
+- For building from source: **Swift 5.9+** (Xcode 15+ or matching Command Line Tools)
 
-## Quick Start: Build & Install
+## Quick Start: Install
+
+### Option 1: Download Prebuilt Universal App (Recommended)
+
+1. Download **`MacGuard-v*-universal.zip`** from the [Latest Release](https://github.com/Alenryuichi/mac-guard/releases/latest) (supports both Apple Silicon and Intel Macs).
+2. Unzip and move `MacGuard.app` into `/Applications`.
+3. **First launch (ad-hoc signed)**: Prebuilt releases are ad-hoc signed rather than Apple-notarized. Clear the download quarantine flag before launching so macOS Gatekeeper does not warn that the app is damaged:
 
 ```bash
-# Run unit tests
-make test
+xattr -cr /Applications/MacGuard.app && open /Applications/MacGuard.app
+```
 
-# Debug build
-make build
+4. *(Optional)* Verify the download checksum with `SHA256SUMS.txt` from the release page:
 
-# Build release binary and package signed build/MacGuard.app
-make app
+```bash
+shasum -a 256 -c SHA256SUMS.txt
+```
 
-# Build and launch build/MacGuard.app
-make run
+### Option 2: Build from Source
 
-# Package and install to /Applications/MacGuard.app
-make install
+```bash
+git clone https://github.com/Alenryuichi/mac-guard.git
+cd mac-guard
 
-# Clean build artifacts
-make clean
+# Package and install directly to /Applications/MacGuard.app
+make install && open /Applications/MacGuard.app
+```
+
+Other build targets:
+
+```bash
+make test           # Run unit tests
+make build          # Debug build
+make app            # Build release binary and package signed build/MacGuard.app
+make app-universal  # Build Universal (arm64 + x86_64) build/MacGuard.app
+make run            # Build and launch build/MacGuard.app
+make clean          # Clean build artifacts
 ```
 
 ### Customizing Bundle ID, Version & Signing Identity
@@ -175,6 +203,8 @@ MacGuard supports pushing background watchdog alerts to:
 
 Click **Clear** at any time to remove the host webhook configuration.
 
-## License
+## Contributing & License
+
+Contributions are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md) and [CHANGELOG.md](CHANGELOG.md).
 
 Released under the [MIT License](LICENSE). Copyright © 2026 MacGuard Contributors.

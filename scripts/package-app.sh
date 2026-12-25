@@ -9,6 +9,7 @@ BUNDLE_ID="${BUNDLE_ID:-io.github.macguard.app}"
 APP_VERSION="${APP_VERSION:-1.0.0}"
 BUILD_NUMBER="${BUILD_NUMBER:-1}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+UNIVERSAL="${UNIVERSAL:-0}"
 
 BUILD_DIR="${ROOT_DIR}/build"
 APP_BUNDLE="${BUILD_DIR}/${APP_NAME}.app"
@@ -19,16 +20,36 @@ CORE_RESOURCES_SRC="${ROOT_DIR}/Sources/MacGuardCore/Resources"
 
 cd "${ROOT_DIR}"
 
-echo "==> Building ${APP_NAME} v${APP_VERSION} (${BUNDLE_ID}) [release]..."
-swift build -c release
+SWIFT_BUILD_ARGS=(-c release)
+if [ "${UNIVERSAL}" = "1" ]; then
+  SWIFT_BUILD_ARGS+=(--arch arm64 --arch x86_64)
+  echo "==> Building ${APP_NAME} v${APP_VERSION} (${BUNDLE_ID}) [release universal: arm64 + x86_64]..."
+else
+  echo "==> Building ${APP_NAME} v${APP_VERSION} (${BUNDLE_ID}) [release]..."
+fi
 
-BIN_DIR="$(swift build -c release --show-bin-path)"
+swift build "${SWIFT_BUILD_ARGS[@]}"
+
+BIN_DIR="$(swift build "${SWIFT_BUILD_ARGS[@]}" --show-bin-path)"
 EXECUTABLE_SRC="${BIN_DIR}/${APP_NAME}"
 RESOURCE_BUNDLE_SRC="${BIN_DIR}/${APP_NAME}_MacGuardCore.bundle"
 
 if [ ! -f "${EXECUTABLE_SRC}" ]; then
   echo "ERROR: Built executable not found at ${EXECUTABLE_SRC}" >&2
   exit 1
+fi
+
+if [ "${UNIVERSAL}" = "1" ]; then
+  ARCHS="$(lipo -archs "${EXECUTABLE_SRC}")"
+  echo "==> Universal binary architectures: ${ARCHS}"
+  case " ${ARCHS} " in
+    *" arm64 "* ) ;;
+    * ) echo "ERROR: Missing arm64 slice in universal binary (${ARCHS})" >&2; exit 1 ;;
+  esac
+  case " ${ARCHS} " in
+    *" x86_64 "* ) ;;
+    * ) echo "ERROR: Missing x86_64 slice in universal binary (${ARCHS})" >&2; exit 1 ;;
+  esac
 fi
 
 echo "==> Assembling ${APP_BUNDLE}..."

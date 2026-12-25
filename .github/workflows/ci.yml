@@ -16,7 +16,7 @@ concurrency:
 jobs:
   build-and-test:
     name: Build, Test & Package (macOS)
-    runs-on: macos-14
+    runs-on: macos-15
 
     steps:
       - name: Checkout repository
@@ -35,17 +35,23 @@ jobs:
       - name: Run Swift unit tests
         run: swift test
 
-      - name: Package MacGuard.app
-        run: ./scripts/package-app.sh
+      - name: Package Universal MacGuard.app
+        run: UNIVERSAL=1 ./scripts/package-app.sh
+
+      - name: Verify Universal binary slices
+        run: |
+          lipo -info build/MacGuard.app/Contents/MacOS/MacGuard
+          otool -arch arm64 -l build/MacGuard.app/Contents/MacOS/MacGuard | grep -A3 LC_BUILD_VERSION
+          otool -arch x86_64 -l build/MacGuard.app/Contents/MacOS/MacGuard | grep -A3 LC_BUILD_VERSION
 
       - name: Archive MacGuard.app bundle
         run: |
           mkdir -p build/artifacts
-          ditto -c -k --sequesterRsrc --keepParent build/MacGuard.app build/artifacts/MacGuard-macos.zip
+          ditto -c -k --sequesterRsrc --keepParent build/MacGuard.app build/artifacts/MacGuard-macos-universal.zip
 
       - name: Upload MacGuard.app artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MacGuard-macos
-          path: build/artifacts/MacGuard-macos.zip
+          name: MacGuard-macos-universal
+          path: build/artifacts/MacGuard-macos-universal.zip
           if-no-files-found: error

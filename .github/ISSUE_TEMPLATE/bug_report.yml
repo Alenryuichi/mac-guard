@@ -1,0 +1,60 @@
+name: Bug Report
+description: Report a bug, crash, or watchdog issue in MacGuard
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please check that no personal secrets or webhook URLs are included in logs before submitting.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear, concise description of the bug and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open MacGuard popover
+        2. Click '...'
+        3. Observe '...'
+    validations:
+      required: true
+
+  - type: input
+    id: macos_version
+    attributes:
+      label: macOS Version
+      placeholder: "e.g. macOS 15.3 (24D60)"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: architecture
+    attributes:
+      label: Mac Hardware / Chip
+      options:
+        - Apple Silicon (M1 / M2 / M3 / M4)
+        - Intel (x86_64)
+    validations:
+      required: true
+
+  - type: input
+    id: app_version
+    attributes:
+      label: MacGuard Version & Install Method
+      placeholder: "e.g. v1.0.0 (GitHub Release zip / built from source)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs (optional)
+      description: Output from `/var/log/macguard-watchdog.log` or `launchctl print system/io.github.macguard.watchdog` (redact any personal volume names or secrets).
+      render: shell

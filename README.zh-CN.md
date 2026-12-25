@@ -9,6 +9,8 @@
   </p>
 
   <p>
+    <a href="https://github.com/Alenryuichi/mac-guard/actions/workflows/ci.yml"><img src="https://github.com/Alenryuichi/mac-guard/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+    <a href="https://github.com/Alenryuichi/mac-guard/releases/latest"><img src="https://img.shields.io/github/v/release/Alenryuichi/mac-guard?label=Release&color=0969DA" alt="Latest Release" /></a>
     <a href="https://www.apple.com/macos/"><img src="https://img.shields.io/badge/macOS-13%2B-000000?logo=apple&logoColor=white" alt="macOS 13+" /></a>
     <a href="https://swift.org/"><img src="https://img.shields.io/badge/Swift-5.9%2B-F05138?logo=swift&logoColor=white" alt="Swift 5.9+" /></a>
     <a href="#架构与安全设计"><img src="https://img.shields.io/badge/dependencies-0-2EA043" alt="零依赖" /></a>
@@ -60,9 +62,16 @@ mac-guard/
 ├── Package.swift
 ├── Makefile
 ├── LICENSE
+├── SECURITY.md
+├── CHANGELOG.md
+├── CONTRIBUTING.md
 ├── README.md
 ├── README.zh-CN.md
-├── .github/workflows/ci.yml                 # macOS CI：bash -n、swift test、打包与产物上传
+├── .github/
+│   ├── workflows/
+│   │   ├── ci.yml                           # macOS CI：bash -n、swift test、Universal 打包
+│   │   └── release.yml                      # Tag 发布：Universal zip + SHA256SUMS + GitHub Release
+│   └── ISSUE_TEMPLATE/                      # 结构化 Bug 报告与需求建议模板
 ├── assets/
 │   ├── AppIconSource.png                    # 1024x1024 母版图标（Braun 24/7 翻页钟风格）
 │   ├── AppIconPreview.png                   # macOS HIG 圆角矩形图标预览
@@ -100,31 +109,50 @@ mac-guard/
 - **防抖动自愈机制**：重启超标 `fseventsd` / `mds` / `mds_stores` 前会经过延迟复检，并强制执行可配置的单进程冷却期，避免反复重启风暴。
 - **电源断言干净释放**：切换防休眠模式、触发低电量保护或退出 MacGuard 时，均会干净释放所有 `IOPMAssertion`。
 
+完整的权限边界清单、宿主机文件路径与纯命令行彻底卸载指令见 [SECURITY.md](SECURITY.md)。
+
 ## 环境要求
 
-- **macOS 13.0 (Ventura)** 及以上（Apple Silicon 与 Intel 通用）
-- **Swift 5.9+**（Xcode 15+ 或对应 Command Line Tools）
+- **macOS 13.0 (Ventura)** 及以上（Apple Silicon 与 Intel 通用 Universal 包）
+- 如需从源码自行编译：**Swift 5.9+**（Xcode 15+ 或对应 Command Line Tools）
 
-## 快速编译与安装
+## 快速安装
+
+### 方式一：直接下载预编译 Universal 应用（推荐）
+
+1. 前往 [Releases 最新版本](https://github.com/Alenryuichi/mac-guard/releases/latest) 下载 **`MacGuard-v*-universal.zip`**（同时原生支持 Apple Silicon 与 Intel Mac）。
+2. 解压并将 `MacGuard.app` 拖入 `/Applications`。
+3. **首次打开说明（ad-hoc 签名）**：开源预编译包采用本地 ad-hoc 签名而非 Apple 付费公证；首次启动前请先清除下载隔离属性，避免 macOS Gatekeeper 提示「已损坏」：
 
 ```bash
-# 运行单元测试
-make test
+xattr -cr /Applications/MacGuard.app && open /Applications/MacGuard.app
+```
 
-# Debug 构建
-make build
+4. *（可选）* 结合 Release 页附带的 `SHA256SUMS.txt` 校验压缩包完整性：
 
-# Release 构建并打包签名到 build/MacGuard.app
-make app
+```bash
+shasum -a 256 -c SHA256SUMS.txt
+```
 
-# 构建并直接启动 build/MacGuard.app
-make run
+### 方式二：从源码编译安装
 
-# 打包并安装到 /Applications/MacGuard.app
-make install
+```bash
+git clone https://github.com/Alenryuichi/mac-guard.git
+cd mac-guard
 
-# 清理构建产物
-make clean
+# 打包并安装至 /Applications/MacGuard.app
+make install && open /Applications/MacGuard.app
+```
+
+其他构建命令：
+
+```bash
+make test           # 运行单元测试
+make build          # Debug 构建
+make app            # Release 构建并打包签名到 build/MacGuard.app
+make app-universal  # 构建 Universal（arm64 + x86_64）通用包
+make run            # 构建并直接启动 build/MacGuard.app
+make clean          # 清理构建产物
 ```
 
 ### 自定义 Bundle ID、版本号与签名身份
@@ -175,6 +203,8 @@ SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
 
 随时可点击 **清除** 删除宿主机上的 Webhook 配置。
 
-## License
+## 参与贡献与开源协议
+
+欢迎提交 Issue 与 PR，详见 [CONTRIBUTING.md](CONTRIBUTING.md) 与 [CHANGELOG.md](CHANGELOG.md)。
 
 基于 [MIT License](LICENSE) 开源。Copyright © 2026 MacGuard Contributors.

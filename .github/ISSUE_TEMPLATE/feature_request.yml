@@ -1,0 +1,25 @@
+name: Feature Request
+description: Suggest a high-ROI improvement for 24/7 Mac reliability
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What 24/7 reliability problem does this solve?
+      description: Describe the real failure mode or workflow friction you hit on an always-on Mac.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Keep MacGuard's zero-dependency, low-overhead, and strict privilege separation principles in mind.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered (optional)
+      description: Any existing macOS built-in tools or open-source utilities you've tried.
