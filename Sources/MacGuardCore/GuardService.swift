@@ -1,0 +1,1528 @@
+import AppKit
+import Darwin
+import Foundation
+
+/// Read-only inspection and privileged management layer for the MacGuard
+/// LaunchDaemon, Spotlight indexing state, runaway processes, host power settings,
+/// webhook configuration, and logs.
+public final class GuardService: @unchecked Sendable {
+    public static let shared = GuardService()
+
+    public static let daemonLabel = "io.github.macguard.watchdog"
+    public static let installedScriptPath = "/usr/local/libexec/macguard-watchdog.sh"
+    public static let installedConfigPath = "/usr/local/etc/macguard-watchdog.conf"
+    public static let installedWebhookPath = "/usr/local/etc/macguard-watchdog.webhook"
+    public static let installedPlistPath = "/Library/LaunchDaemons/io.github.macguard.watchdog.plist"
+    public static let defaultLogPath = "/var/log/macguard-watchdog.log"
+
+    // Pre-v1.0 legacy daemon paths cleaned up automatically during install/uninstall.
+    private static let legacyDaemonLabel = "com.local.mac-daemon-watchdog"
+    private static let legacyPlistPath = "/Library/LaunchDaemons/com.local.mac-daemon-watchdog.plist"
+    private static let legacyScriptPath = "/usr/local/libexec/mac-daemon-watchdog.sh"
+    private static let legacyConfigPath = "/usr/local/etc/mac-daemon-watchdog.conf"
+    private static let legacyWebhookPath = "/usr/local/etc/mac-daemon-watchdog.webhook"
+
+    public struct RunawaySample: Equatable, Sendable {
+        public let pid: Int
+        public let uid: Int
+        public let cpuPercent: Double
+        public let memoryMB: Int
+        public let state: String
+        public let name: String
+
+        public init(pid: Int, uid: Int, cpuPercent: Double, memoryMB: Int, state: String, name: String) {
+            self.pid = pid
+            self.uid = uid
+            self.cpuPercent = cpuPercent
+            self.memoryMB = memoryMB
+            self.state = state
+            self.name = name
+        }
+    }
+
+    private struct RunawayTrackEntry {
+        let firstSeen: Date
+        let hits: Int
+    }
+
+    private static let excludedRunawayProcessNames: Set<String> = [
+        "fseventsd",
+        "mds",
+        "mds_stores",
+        "kernel_task",
+        "WindowServer",
+        "WindowManager",
+        "loginwindow",
+        "Dock",
+        "Finder",
+        "SystemUIServer"
+    ]
+
+    private static let spotlightHelperNames: Set<String> = [
+        "mdworker",
+        "mdworker_shared",
+        "mds_sync",
+        "mdbulkimport",
+        "mdimport",
+        "mdwrite"
+    ]
+
+    private static let scriptResourceName = "macguard-watchdog.sh"
+    private static let configResourceName = "macguard-watchdog.conf"
+    private static let plistResourceName = "io.github.macguard.watchdog.plist"
+    private static let resourceBundleName = "MacGuard_MacGuardCore.bundle"
+
+    private static let swapUsedRegex = try? NSRegularExpression(
+        pattern: #"used\s*=\s*([0-9]+(?:\.[0-9]+)?[BKMGTbkmgt]?)"#,
+        options: [.caseInsensitive]
+    )
+    private static let swapTotalRegex = try? NSRegularExpression(
+        pattern: #"total\s*=\s*([0-9]+(?:\.[0-9]+)?[BKMGTbkmgt]?)"#,
+        options: [.caseInsensitive]
+    )
+
+    private struct CommandResult {
+        let exitCode: Int32
+        let stdout: String
+        let stderr: String
+    }
+
+    private struct TopProcessSample {
+        let pid: Int
+        let memoryMB: Int
+        let compressedMB: Int
+        let state: String
+    }
+
+    private final class DataBox: @unchecked Sendable {
+        var data = Data()
+    }
+
+    private let workQueue = DispatchQueue(
+        label: "io.github.macguard.service",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+    private let runawayLock = NSLock()
+    private var highCPUTracker: [Int: RunawayTrackEntry] = [:]
+    private var stuckTracker: [Int: RunawayTrackEntry] = [:]
+
+    public init() {}
+
+    // MARK: - Read-Only Inspection
+
+    public func collectSnapshot(includeSpotlightAndLogs: Bool = true) -> GuardStatusSnapshot {
+        let fileManager = FileManager.default
+        let daemonInstalled = fileManager.fileExists(atPath: Self.installedScriptPath)
+            && fileManager.fileExists(atPath: Self.installedPlistPath)
+        let daemonLoaded = self.isDaemonLoaded()
+        let daemonNeedsUpdate = daemonInstalled && self.isInstalledDaemonOutdated()
+        let legacyDaemonDetected = fileManager.fileExists(atPath: Self.legacyPlistPath)
+            || fileManager.fileExists(atPath: Self.legacyScriptPath)
+        let config = self.readConfig()
+        let daemons = self.readDaemonMetrics(config: config)
+        let runawayProcesses = self.readRunawayProcesses()
+        let spotlightVolumes = includeSpotlightAndLogs ? self.readSpotlightVolumes() : []
+        let logPath = GuardConfig.sanitizedLogFilePath(config.logFile)
+        let recentLogs = includeSpotlightAndLogs ? self.readRecentLogs(logPath: logPath, limit: 15) : []
+        let hostPower = includeSpotlightAndLogs ? self.readHostPowerStatus() : .unknown
+        let webhookConfiguredOnHost = fileManager.fileExists(atPath: Self.installedWebhookPath)
+        let apfsSnapshotCount = includeSpotlightAndLogs ? self.readAPFSLocalSnapshotCount() : 0
+
+        return GuardStatusSnapshot(
+            timestamp: Date(),
+            daemonInstalled: daemonInstalled,
+            daemonLoaded: daemonLoaded,
+            daemonNeedsUpdate: daemonNeedsUpdate,
+            legacyDaemonDetected: legacyDaemonDetected,
+            daemons: daemons,
+            runawayProcesses: runawayProcesses,
+            spotlightVolumes: spotlightVolumes,
+            recentLogs: recentLogs,
+            config: config,
+            hostPower: hostPower,
+            webhookConfiguredOnHost: webhookConfiguredOnHost,
+            apfsLocalSnapshotCount: apfsSnapshotCount
+        )
+    }
+
+    public func readConfig() -> GuardConfig {
+        if let content = try? String(contentsOfFile: Self.installedConfigPath, encoding: .utf8) {
+            return Self.parseConfig(content: content)
+        }
+        if let bundledURL = self.locateBundledResource(filename: Self.configResourceName),
+           let content = try? String(contentsOf: bundledURL, encoding: .utf8)
+        {
+            return Self.parseConfig(content: content)
+        }
+        return .defaults
+    }
+
+    public func readRecentLogs(logPath: String = GuardService.defaultLogPath, limit: Int = 15) -> [GuardLogEntry] {
+        guard limit > 0 else { return [] }
+        let fileURL = URL(fileURLWithPath: logPath)
+        guard FileManager.default.isReadableFile(atPath: fileURL.path) else {
+            return []
+        }
+
+        let content: String
+        do {
+            let handle = try FileHandle(forReadingFrom: fileURL)
+            defer { try? handle.close() }
+
+            let fileSize = try handle.seekToEnd()
+            let maxTailBytes: UInt64 = 131_072
+            let offset: UInt64 = fileSize > maxTailBytes ? (fileSize - maxTailBytes) : 0
+            try handle.seek(toOffset: offset)
+
+            var data = (try handle.readToEnd()) ?? Data()
+            if offset > 0, let firstNewline = data.firstIndex(of: 0x0A) {
+                data = Data(data[data.index(after: firstNewline)...])
+            }
+            content = String(decoding: data, as: UTF8.self)
+        } catch {
+            return []
+        }
+
+        let parsed = content
+            .split(whereSeparator: \.isNewline)
+            .enumerated()
+            .compactMap { index, rawLine in
+                Self.parseLogLine(String(rawLine), idPrefix: "\(index)")
+            }
+
+        return Array(parsed.suffix(limit).reversed())
+    }
+
+    public func readSpotlightVolumes() -> [SpotlightVolume] {
+        let keys: Set<URLResourceKey> = [
+            .volumeNameKey,
+            .volumeIsLocalKey,
+            .volumeIsReadOnlyKey
+        ]
+        let mountedURLs = FileManager.default.mountedVolumeURLs(
+            includingResourceValuesForKeys: Array(keys),
+            options: [.skipHiddenVolumes]
+        ) ?? []
+
+        var seenPaths = Set<String>()
+        var candidates: [(name: String, path: String, isSystem: Bool)] = []
+
+        // Always include the root system volume "/" (Sealed System Volume reports volumeIsReadOnly == true on macOS 10.15+).
+        let rootURL = URL(fileURLWithPath: "/")
+        let rootValues = try? rootURL.resourceValues(forKeys: [.volumeNameKey])
+        let rootName = (rootValues?.volumeName).flatMap { $0.isEmpty ? nil : $0 } ?? "Macintosh HD"
+        candidates.append((name: rootName, path: "/", isSystem: true))
+        seenPaths.insert("/")
+
+        var externalCandidates: [(name: String, path: String, isSystem: Bool)] = []
+        for url in mountedURLs {
+            let standardizedPath = url.standardizedFileURL.path
+            let resolvedPath = url.resolvingSymlinksInPath().path
+            if standardizedPath == "/" || resolvedPath == "/" {
+                continue
+            }
+            guard standardizedPath.hasPrefix("/Volumes/"),
+                  !url.lastPathComponent.hasPrefix("."),
+                  seenPaths.insert(standardizedPath).inserted
+            else {
+                continue
+            }
+            guard let values = try? url.resourceValues(forKeys: keys),
+                  values.volumeIsLocal == true,
+                  values.volumeIsReadOnly != true
+            else {
+                continue
+            }
+            let volumeName = (values.volumeName).flatMap { $0.isEmpty ? nil : $0 } ?? url.lastPathComponent
+            externalCandidates.append((name: volumeName, path: standardizedPath, isSystem: false))
+        }
+
+        externalCandidates.sort {
+            $0.name.localizedStandardCompare($1.name) == .orderedAscending
+        }
+        candidates.append(contentsOf: externalCandidates)
+
+        return candidates.map { candidate in
+            let result = self.runCommand(
+                executable: "/usr/bin/mdutil",
+                arguments: ["-s", "--", candidate.path],
+                timeout: 5.0
+            )
+            let combined = [result.stdout, result.stderr]
+                .filter { !$0.isEmpty }
+                .joined(separator: "\n")
+            let state = Self.parseSpotlightState(output: combined)
+            return SpotlightVolume(
+                name: candidate.name,
+                path: candidate.path,
+                state: state,
+                isSystemVolume: candidate.isSystem
+            )
+        }
+    }
+
+    // MARK: - Privileged & Management Actions
+
+    public func installOrUpdateDaemon(config: GuardConfig? = nil, runNow: Bool = true) async throws -> String {
+        try await self.runOffMain {
+            let scriptURL = try self.requireBundledResource(filename: Self.scriptResourceName)
+            let plistURL = try self.requireBundledResource(filename: Self.plistResourceName)
+
+            let defaultConfigContent: String
+            if let config {
+                defaultConfigContent = config.serialize() + "\n"
+            } else {
+                let defaultConfigURL = try self.requireBundledResource(filename: Self.configResourceName)
+                defaultConfigContent = (try? String(contentsOf: defaultConfigURL, encoding: .utf8))
+                    ?? (GuardConfig.defaults.serialize() + "\n")
+            }
+            let overwriteExistingConfig = (config != nil)
+
+            let targetLogPath = GuardConfig.sanitizedLogFilePath(config?.logFile ?? Self.defaultLogPath)
+            let logDirPath = URL(fileURLWithPath: targetLogPath).deletingLastPathComponent().path
+            let serviceTarget = "system/\(Self.daemonLabel)"
+            let legacyServiceTarget = "system/\(Self.legacyDaemonLabel)"
+            let quotedConfDst = Self.shellQuote(Self.installedConfigPath)
+            let quotedScriptDst = Self.shellQuote(Self.installedScriptPath)
+            let quotedPlistDst = Self.shellQuote(Self.installedPlistPath)
+            let quotedLogPath = Self.shellQuote(targetLogPath)
+            let heredocMarker = "MACGUARD_CONF_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+
+            var lines: [String] = [
+                "set -e",
+                "umask 077",
+                // Cleanly retire any pre-v1.0 legacy daemon before bootstrapping io.github.macguard.watchdog.
+                "/bin/launchctl bootout \(Self.shellQuote(legacyServiceTarget)) 2>/dev/null || true",
+                "/bin/launchctl disable \(Self.shellQuote(legacyServiceTarget)) 2>/dev/null || true",
+                "rm -f \(Self.shellQuote(Self.legacyPlistPath)) \(Self.shellQuote(Self.legacyScriptPath))",
+                "rm -rf /var/run/mac-daemon-watchdog /var/tmp/mac-daemon-watchdog",
+                "/bin/launchctl bootout \(Self.shellQuote(serviceTarget)) 2>/dev/null || true",
+                "mkdir -p /usr/local/libexec /usr/local/etc /Library/LaunchDaemons \(Self.shellQuote(logDirPath))",
+                "for p in \(quotedScriptDst) \(quotedConfDst) \(quotedPlistDst) \(quotedLogPath); do if [ -L \"$p\" ]; then echo \"Refusing symlink target: $p\" >&2; exit 1; fi; done",
+                "install -m 755 -o root -g wheel \(Self.shellQuote(scriptURL.path)) \(quotedScriptDst)"
+            ]
+
+            let writeConfigSnippet = """
+            tmp_conf="$(mktemp /usr/local/etc/.macguard-watchdog.XXXXXX)"
+            cat <<'\(heredocMarker)' > "$tmp_conf"
+            \(defaultConfigContent)\(heredocMarker)
+            chown root:wheel "$tmp_conf" && chmod 644 "$tmp_conf"
+            mv -f "$tmp_conf" \(quotedConfDst)
+            """
+
+            if overwriteExistingConfig {
+                lines.append(writeConfigSnippet)
+            } else {
+                lines.append(
+                    "if [ ! -f \(quotedConfDst) ]; then\n\(writeConfigSnippet)\nelse\nchown root:wheel \(quotedConfDst) && chmod 644 \(quotedConfDst)\nfi"
+                )
+            }
+
+            lines.append(
+                "install -m 644 -o root -g wheel \(Self.shellQuote(plistURL.path)) \(quotedPlistDst)"
+            )
+            lines.append(
+                "touch \(quotedLogPath) && chown root:wheel \(quotedLogPath) && chmod 644 \(quotedLogPath)"
+            )
+
+            // Execute --now BEFORE bootstrapping launchd to prevent RunAtLoad from racing on run.lock.
+            if runNow {
+                let langArg = GuardConfig.sanitizedLanguage(config?.language ?? "en")
+                lines.append("/bin/bash \(quotedScriptDst) --now --lang \(langArg)")
+            }
+
+            lines.append("/bin/launchctl bootout \(Self.shellQuote(serviceTarget)) 2>/dev/null || true")
+            // Enable BEFORE bootstrap so re-installing after uninstall (which calls disable) always succeeds.
+            lines.append("/bin/launchctl enable \(Self.shellQuote(serviceTarget))")
+            lines.append("/bin/launchctl bootstrap system \(quotedPlistDst)")
+
+            let output = try self.runPrivilegedShellScript(lines.joined(separator: "\n"))
+            return output
+        }
+    }
+
+    public func uninstallDaemon() async throws -> String {
+        try await self.runOffMain {
+            let serviceTarget = "system/\(Self.daemonLabel)"
+            let legacyServiceTarget = "system/\(Self.legacyDaemonLabel)"
+            let lines: [String] = [
+                "set -e",
+                "/bin/launchctl bootout \(Self.shellQuote(serviceTarget)) 2>/dev/null || true",
+                "/bin/launchctl disable \(Self.shellQuote(serviceTarget)) 2>/dev/null || true",
+                "/bin/launchctl bootout \(Self.shellQuote(legacyServiceTarget)) 2>/dev/null || true",
+                "/bin/launchctl disable \(Self.shellQuote(legacyServiceTarget)) 2>/dev/null || true",
+                "rm -f \(Self.shellQuote(Self.installedPlistPath))",
+                "rm -f \(Self.shellQuote(Self.installedScriptPath))",
+                "rm -f \(Self.shellQuote(Self.installedConfigPath))",
+                "rm -f \(Self.shellQuote(Self.installedWebhookPath))",
+                "rm -f \(Self.shellQuote(Self.legacyPlistPath)) \(Self.shellQuote(Self.legacyScriptPath)) \(Self.shellQuote(Self.legacyConfigPath)) \(Self.shellQuote(Self.legacyWebhookPath))",
+                "rm -rf /var/run/macguard-watchdog /var/run/mac-daemon-watchdog /var/tmp/mac-daemon-watchdog"
+            ]
+
+            let output = try self.runPrivilegedShellScript(lines.joined(separator: "\n"))
+            return output
+        }
+    }
+
+    public func saveConfig(_ config: GuardConfig) async throws -> String {
+        try await self.runOffMain {
+            let serialized = config.serialize() + "\n"
+            let quotedConfDst = Self.shellQuote(Self.installedConfigPath)
+            let heredocMarker = "MACGUARD_CONF_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+
+            let lines: [String] = [
+                "set -e",
+                "umask 077",
+                "mkdir -p /usr/local/etc",
+                "if [ -L \(quotedConfDst) ]; then echo \"Refusing symlink target: \(Self.installedConfigPath)\" >&2; exit 1; fi",
+                "tmp_conf=\"$(mktemp /usr/local/etc/.macguard-watchdog.XXXXXX)\"",
+                "cat <<'\(heredocMarker)' > \"$tmp_conf\"\n\(serialized)\(heredocMarker)",
+                "chown root:wheel \"$tmp_conf\" && chmod 644 \"$tmp_conf\"",
+                "mv -f \"$tmp_conf\" \(quotedConfDst)"
+            ]
+
+            let output = try self.runPrivilegedShellScript(lines.joined(separator: "\n"))
+            return output
+        }
+    }
+
+    public func runCleanupNow(language: String = "en") async throws -> String {
+        try await self.runOffMain {
+            let scriptPath: String
+            if FileManager.default.fileExists(atPath: Self.installedScriptPath) {
+                scriptPath = Self.installedScriptPath
+            } else {
+                scriptPath = try self.requireBundledResource(filename: Self.scriptResourceName).path
+            }
+
+            let safeLang = GuardConfig.sanitizedLanguage(language)
+            let command = "/bin/bash \(Self.shellQuote(scriptPath)) --now --lang \(safeLang)"
+            let output = try self.runPrivilegedShellScript(command)
+            return output
+        }
+    }
+
+    public func sendTestSavedWebhook(language: String = "en") async throws -> String {
+        try await self.runOffMain {
+            let scriptPath: String
+            if FileManager.default.fileExists(atPath: Self.installedScriptPath) {
+                scriptPath = Self.installedScriptPath
+            } else {
+                scriptPath = try self.requireBundledResource(filename: Self.scriptResourceName).path
+            }
+
+            let safeLang = GuardConfig.sanitizedLanguage(language)
+            let command = "/bin/bash \(Self.shellQuote(scriptPath)) --test-webhook --lang \(safeLang)"
+            return try self.runPrivilegedShellScript(command)
+        }
+    }
+
+    public func sendTestNotification(
+        title: String = "MacGuard Watchdog",
+        subtitle: String = "Notifications Active",
+        body: String = "MacGuard will notify you here after automatic daemon cleanup or host alerts."
+    ) async throws {
+        try await self.runOffMain {
+            let result = self.runCommand(
+                executable: "/usr/bin/osascript",
+                arguments: [
+                    "-e", "on run argv",
+                    "-e", "display notification (item 3 of argv) with title (item 1 of argv) subtitle (item 2 of argv)",
+                    "-e", "end run",
+                    "--",
+                    title,
+                    subtitle,
+                    body
+                ]
+            )
+            if result.exitCode != 0 {
+                let message = [result.stderr, result.stdout]
+                    .filter { !$0.isEmpty }
+                    .joined(separator: "\n")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                throw GuardActionError.executionFailed(message.isEmpty ? "Failed to deliver desktop notification" : message)
+            }
+        }
+    }
+
+    public func setSpotlight(enabled: Bool, forVolumePath path: String) async throws -> String {
+        try await self.runOffMain {
+            let validPath = try Self.validateVolumePath(path)
+            let flag = enabled ? "on" : "off"
+            let command = "/usr/bin/mdutil -i \(flag) -- \(Self.shellQuote(validPath))"
+            return try self.runPrivilegedShellScript(command)
+        }
+    }
+
+    public func eraseSpotlightIndex(forVolumePath path: String) async throws -> String {
+        try await self.runOffMain {
+            let validPath = try Self.validateVolumePath(path)
+            let command = "/usr/bin/mdutil -E -- \(Self.shellQuote(validPath))"
+            return try self.runPrivilegedShellScript(command)
+        }
+    }
+
+    public func setAutoRestartOnPowerLoss(enabled: Bool) async throws -> String {
+        try await self.runOffMain {
+            let value = enabled ? "1" : "0"
+            let command = "/usr/bin/pmset -a autorestart \(value)"
+            return try self.runPrivilegedShellScript(command)
+        }
+    }
+
+    /// Applies recommended 24/7 AC-only power settings (`sleep 0`, `disksleep 0`, `womp 1`,
+    /// plus `autorestart 1` on desktop Macs that support it). Leaves Battery Power untouched.
+    public func applyHost24x7ACPowerProfile(includeAutoRestart: Bool) async throws -> String {
+        try await self.runOffMain {
+            var commands = [
+                "set -e",
+                "/usr/bin/pmset -c sleep 0 disksleep 0 womp 1"
+            ]
+            if includeAutoRestart {
+                commands.append("/usr/bin/pmset -a autorestart 1")
+            }
+            return try self.runPrivilegedShellScript(commands.joined(separator: "\n"))
+        }
+    }
+
+    /// Safely thins purgeable APFS local Time Machine snapshots on `/` without touching user files.
+    public func thinAPFSSnapshots(reclaimBytes: UInt64 = 20_000_000_000) async throws -> String {
+        try await self.runOffMain {
+            let safeBytes = max(1_000_000_000, min(reclaimBytes, 500_000_000_000))
+            let command = "/usr/bin/tmutil thinlocalsnapshots / \(safeBytes) 4"
+            return try self.runPrivilegedShellScript(command)
+        }
+    }
+
+    public func terminateUserProcess(pid: Int) async throws {
+        try await self.runOffMain {
+            let selfPID = Int(getpid())
+            guard pid > 1, pid != selfPID, pid <= Int(pid_t.max) else {
+                throw GuardActionError.invalidInput("Refusing to terminate protected or invalid PID \(pid)")
+            }
+
+            let currentUID = Int(getuid())
+            guard let initialIdentity = self.readProcessIdentity(pid: pid) else {
+                throw GuardActionError.executionFailed("Process (PID \(pid)) no longer exists")
+            }
+            guard initialIdentity.uid == currentUID else {
+                throw GuardActionError.invalidInput("Only processes owned by the current user can be terminated (PID \(pid))")
+            }
+
+            let targetPID = pid_t(pid)
+            if kill(targetPID, SIGTERM) != 0 {
+                if errno == ESRCH {
+                    return
+                }
+                let reason = String(cString: strerror(errno))
+                throw GuardActionError.executionFailed("Failed to send SIGTERM to PID \(pid): \(reason)")
+            }
+
+            // Wait up to 1.5s for graceful exit before escalating to SIGKILL.
+            for _ in 0..<15 {
+                Thread.sleep(forTimeInterval: 0.1)
+                if kill(targetPID, 0) != 0 && errno == ESRCH {
+                    return
+                }
+            }
+
+            if kill(targetPID, 0) == 0 {
+                // Re-verify both UID and process start time before SIGKILL to guard against same-user PID reuse.
+                if let recheckIdentity = self.readProcessIdentity(pid: pid),
+                   recheckIdentity.uid == currentUID,
+                   recheckIdentity.lstart == initialIdentity.lstart
+                {
+                    if kill(targetPID, SIGKILL) != 0 && errno != ESRCH {
+                        let reason = String(cString: strerror(errno))
+                        throw GuardActionError.executionFailed("Failed to send SIGKILL to PID \(pid): \(reason)")
+                    }
+                }
+            }
+        }
+    }
+
+    public func saveWebhookSettings(_ settings: WebhookSettings) async throws -> String {
+        try await self.runOffMain {
+            let trimmedURL = settings.url.trimmingCharacters(in: .whitespacesAndNewlines)
+            let quotedWebhookDst = Self.shellQuote(Self.installedWebhookPath)
+
+            if !settings.enabled || trimmedURL.isEmpty {
+                let lines: [String] = [
+                    "set -e",
+                    "rm -f \(quotedWebhookDst)"
+                ]
+                return try self.runPrivilegedShellScript(lines.joined(separator: "\n"))
+            }
+
+            let validURL = try WebhookNotifier.validateURL(settings.url)
+            let payloadContent = """
+            WEBHOOK_PROVIDER=\(settings.provider.rawValue)
+            WEBHOOK_URL=\(validURL.absoluteString)
+            """ + "\n"
+
+            // Stage secret in a user-private 0700 directory / 0600 file so the URL never appears in `sh -c` argv.
+            let fileManager = FileManager.default
+            let stagingDir = fileManager.temporaryDirectory
+                .appendingPathComponent("macguard-wh-\(UUID().uuidString)", isDirectory: true)
+            try fileManager.createDirectory(
+                at: stagingDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            defer {
+                try? fileManager.removeItem(at: stagingDir)
+            }
+
+            let stagingFile = stagingDir.appendingPathComponent("webhook.conf")
+            let created = fileManager.createFile(
+                atPath: stagingFile.path,
+                contents: Data(payloadContent.utf8),
+                attributes: [.posixPermissions: 0o600]
+            )
+            guard created else {
+                throw GuardActionError.executionFailed("Failed to create staging file for webhook credentials")
+            }
+
+            let quotedSrc = Self.shellQuote(stagingFile.path)
+            let lines: [String] = [
+                "set -e",
+                "umask 077",
+                "mkdir -p /usr/local/etc",
+                "if [ ! -f \(quotedSrc) ] || [ -L \(quotedSrc) ]; then echo \"Invalid staging webhook file\" >&2; exit 1; fi",
+                "if [ -L \(quotedWebhookDst) ]; then echo \"Refusing symlink target: \(Self.installedWebhookPath)\" >&2; exit 1; fi",
+                "tmp_wh=\"$(mktemp /usr/local/etc/.macguard-watchdog-webhook.XXXXXX)\"",
+                "trap 'rm -f \"$tmp_wh\"' EXIT",
+                "install -m 600 -o root -g wheel \(quotedSrc) \"$tmp_wh\"",
+                "mv -f \"$tmp_wh\" \(quotedWebhookDst)",
+                "trap - EXIT"
+            ]
+
+            return try self.runPrivilegedShellScript(lines.joined(separator: "\n"))
+        }
+    }
+
+    public static func validateVolumePath(_ rawPath: String) throws -> String {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("\0"),
+              !trimmed.contains("\n"),
+              !trimmed.contains("\r"),
+              !trimmed.hasPrefix("-")
+        else {
+            throw GuardActionError.invalidInput("Invalid volume path")
+        }
+        let standardized = URL(fileURLWithPath: trimmed).standardizedFileURL.path
+        guard standardized == "/" || (standardized.hasPrefix("/Volumes/") && standardized.count > "/Volumes/".count) else {
+            throw GuardActionError.invalidInput("Only the root volume (/) or volumes under /Volumes/ are allowed")
+        }
+        return standardized
+    }
+
+    @discardableResult
+    public func openLogFile(logPath: String? = nil) -> Bool {
+        let resolvedPath = GuardConfig.sanitizedLogFilePath(logPath ?? Self.defaultLogPath)
+        let fileURL = URL(fileURLWithPath: resolvedPath)
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            return false
+        }
+        DispatchQueue.main.async {
+            NSWorkspace.shared.open(fileURL)
+        }
+        return true
+    }
+
+    // MARK: - Static Parsing & Escaping Helpers
+
+    public static func shellQuote(_ value: String) -> String {
+        return "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    public static func appleScriptEscape(_ value: String) -> String {
+        return value
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\r", with: "\\r")
+            .replacingOccurrences(of: "\n", with: "\\n")
+            .replacingOccurrences(of: "\t", with: "\\t")
+    }
+
+    public static func parseConfig(content: String) -> GuardConfig {
+        var config = GuardConfig.defaults
+
+        for rawLine in content.split(whereSeparator: \.isNewline) {
+            var line = rawLine.trimmingCharacters(in: .whitespaces)
+            if line.isEmpty || line.hasPrefix("#") {
+                continue
+            }
+            if line.hasPrefix("export ") {
+                line = String(line.dropFirst("export ".count)).trimmingCharacters(in: .whitespaces)
+            }
+            guard let eqIndex = line.firstIndex(of: "=") else {
+                continue
+            }
+
+            let key = String(line[..<eqIndex]).trimmingCharacters(in: .whitespaces)
+            let rawValue = String(line[line.index(after: eqIndex)...]).trimmingCharacters(in: .whitespaces)
+            let value = Self.unquoteConfigValue(rawValue)
+
+            switch key {
+            case "FSEVENTSD_MAX_MB":
+                if let parsed = Int(value), parsed >= 0 { config.fseventsdMaxMB = parsed }
+            case "MDS_MAX_MB":
+                if let parsed = Int(value), parsed >= 0 { config.mdsMaxMB = parsed }
+            case "MDS_STORES_MAX_MB":
+                if let parsed = Int(value), parsed >= 0 { config.mdsStoresMaxMB = parsed }
+            case "RECHECK_DELAY_SECONDS":
+                if let parsed = Int(value), parsed >= 0 { config.recheckDelaySeconds = parsed }
+            case "COOLDOWN_SECONDS":
+                if let parsed = Int(value), parsed >= 0 { config.cooldownSeconds = parsed }
+            case "SWAP_WARN_MB":
+                if let parsed = Int(value), parsed >= 0 { config.swapWarnMB = parsed }
+            case "SWAP_WARN_COOLDOWN_SECONDS":
+                if let parsed = Int(value), parsed >= 0 { config.swapWarnCooldownSeconds = parsed }
+            case "DISK_WARN_FREE_GB":
+                if let parsed = Int(value), parsed >= 0 { config.diskWarnFreeGB = parsed }
+            case "ENABLE_NOTIFICATION":
+                switch value.lowercased() {
+                case "1", "true", "yes":
+                    config.enableNotification = true
+                case "0", "false", "no":
+                    config.enableNotification = false
+                default:
+                    break
+                }
+            case "NOTIFY_ON_BOOT":
+                switch value.lowercased() {
+                case "1", "true", "yes":
+                    config.notifyOnBoot = true
+                case "0", "false", "no":
+                    config.notifyOnBoot = false
+                default:
+                    break
+                }
+            case "LANGUAGE":
+                config.language = GuardConfig.sanitizedLanguage(value)
+            case "LOG_FILE":
+                if !value.isEmpty { config.logFile = value }
+            case "LOG_MAX_BYTES":
+                if let parsed = Int(value), parsed >= 0 { config.logMaxBytes = parsed }
+            default:
+                break
+            }
+        }
+
+        return config
+    }
+
+    public static func parseLogLine(_ line: String, idPrefix: String? = nil) -> GuardLogEntry? {
+        let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("["),
+              let closeBracket = trimmed.firstIndex(of: "]")
+        else {
+            return nil
+        }
+
+        let timestampStart = trimmed.index(after: trimmed.startIndex)
+        let timestamp = String(trimmed[timestampStart..<closeBracket]).trimmingCharacters(in: .whitespaces)
+        guard !timestamp.isEmpty else {
+            return nil
+        }
+
+        let bodyStart = trimmed.index(after: closeBracket)
+        let body = String(trimmed[bodyStart...]).trimmingCharacters(in: .whitespaces)
+        guard !body.isEmpty else {
+            return nil
+        }
+
+        let makeID: (String, String) -> String = { level, message in
+            if let idPrefix {
+                return "\(idPrefix)|\(timestamp)|\(level)|\(message)"
+            }
+            return "\(timestamp)|\(level)|\(message)"
+        }
+
+        if let colonIndex = body.firstIndex(of: ":") {
+            let candidateLevel = String(body[..<colonIndex]).trimmingCharacters(in: .whitespaces)
+            let startsWithUpperASCII = candidateLevel.first.map { $0.isASCII && $0.isUppercase } ?? false
+            let isLevelToken = startsWithUpperASCII
+                && candidateLevel.count <= 16
+                && candidateLevel.allSatisfy { ch in
+                    ch.isASCII && (ch.isUppercase || ch.isNumber || ch == "-" || ch == "_")
+                }
+
+            if isLevelToken {
+                let messageStart = body.index(after: colonIndex)
+                let message = String(body[messageStart...]).trimmingCharacters(in: .whitespaces)
+                return GuardLogEntry(
+                    id: makeID(candidateLevel, message),
+                    timestamp: timestamp,
+                    level: candidateLevel,
+                    message: message
+                )
+            }
+        }
+
+        return GuardLogEntry(
+            id: makeID("INFO", body),
+            timestamp: timestamp,
+            level: "INFO",
+            message: body
+        )
+    }
+
+    public static func parseSpotlightState(output: String) -> SpotlightState {
+        let lower = output.lowercased()
+        if lower.contains("enabling")
+            || lower.contains("disabling")
+            || lower.contains("scanning")
+            || lower.contains("rebuilding")
+        {
+            return .transitioning
+        }
+        if lower.contains("indexing disabled")
+            || lower.contains("searching disabled")
+            || lower.contains("indexing is disabled")
+            || lower.contains("server is disabled")
+            || lower.contains("no index")
+        {
+            return .disabled
+        }
+        if lower.contains("indexing enabled")
+            || lower.contains("searching enabled")
+            || lower.contains("indexing is enabled")
+        {
+            return .enabled
+        }
+        return .unknown
+    }
+
+    public static func parseSwapUsageMB(sysctlOutput: String) -> (used: Int, total: Int) {
+        let nsText = sysctlOutput as NSString
+        let fullRange = NSRange(location: 0, length: nsText.length)
+
+        func extractMB(using regex: NSRegularExpression?) -> Int {
+            guard let match = regex?.firstMatch(in: sysctlOutput, options: [], range: fullRange),
+                  match.numberOfRanges >= 2
+            else {
+                return 0
+            }
+            let valueRange = match.range(at: 1)
+            guard valueRange.location != NSNotFound else {
+                return 0
+            }
+            let token = nsText.substring(with: valueRange)
+            return ByteFormatting.parseMemoryStringToMB(token)
+        }
+
+        return (
+            used: extractMB(using: Self.swapUsedRegex),
+            total: extractMB(using: Self.swapTotalRegex)
+        )
+    }
+
+    public static func parseAutoRestart(pmsetOutput: String) -> Bool? {
+        return Self.parseHostPower(pmsetOutput: pmsetOutput).autoRestartOnPowerLoss
+    }
+
+    public static func parseHostPower(
+        pmsetOutput: String,
+        fileVaultOutput: String? = nil,
+        autoOSUpdateOutput: String? = nil
+    ) -> HostPowerStatus {
+        var inACPowerSection = false
+        var autoRestart: Bool? = nil
+        var acSleep: Int? = nil
+        var acDiskSleep: Int? = nil
+        var acWomp: Bool? = nil
+        var acPowerNap: Bool? = nil
+
+        for rawLine in pmsetOutput.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !trimmed.isEmpty else { continue }
+
+            let startsWithWhitespace = rawLine.first?.isWhitespace ?? false
+            if !startsWithWhitespace && trimmed.hasSuffix(":") {
+                inACPowerSection = (trimmed.lowercased() == "ac power:")
+                continue
+            }
+
+            guard inACPowerSection else { continue }
+
+            let tokens = trimmed.split(whereSeparator: \.isWhitespace)
+            guard tokens.count >= 2 else { continue }
+            let key = tokens[0].lowercased()
+            let val = String(tokens[1])
+
+            switch key {
+            case "autorestart":
+                if val == "1" { autoRestart = true }
+                else if val == "0" { autoRestart = false }
+            case "sleep":
+                if let minutes = Int(val), minutes >= 0 { acSleep = minutes }
+            case "disksleep":
+                if let minutes = Int(val), minutes >= 0 { acDiskSleep = minutes }
+            case "womp":
+                if val == "1" { acWomp = true }
+                else if val == "0" { acWomp = false }
+            case "powernap":
+                if val == "1" { acPowerNap = true }
+                else if val == "0" { acPowerNap = false }
+            default:
+                break
+            }
+        }
+
+        let fileVault = fileVaultOutput.flatMap(Self.parseFileVaultStatus)
+        let autoUpdate = autoOSUpdateOutput.flatMap(Self.parseAutoOSUpdateRestart)
+
+        return HostPowerStatus(
+            autoRestartOnPowerLoss: autoRestart,
+            acSleepMinutes: acSleep,
+            acDiskSleepMinutes: acDiskSleep,
+            acWakeOnNetwork: acWomp,
+            acPowerNap: acPowerNap,
+            fileVaultEnabled: fileVault,
+            autoOSUpdateRestart: autoUpdate
+        )
+    }
+
+    public static func parseFileVaultStatus(_ output: String) -> Bool? {
+        let lower = output.lowercased()
+        if lower.contains("filevault is on") { return true }
+        if lower.contains("filevault is off") { return false }
+        return nil
+    }
+
+    public static func parseAutoOSUpdateRestart(_ output: String) -> Bool? {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch trimmed {
+        case "1", "true", "yes": return true
+        case "0", "false", "no": return false
+        default: return nil
+        }
+    }
+
+    public static func parseAPFSSnapshotCount(_ output: String) -> Int {
+        var count = 0
+        for rawLine in output.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty else { continue }
+            if line.hasPrefix("com.apple.") {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    // MARK: - Private Helpers
+
+    private func readHostPowerStatus() -> HostPowerStatus {
+        let pmsetResult = self.runCommand(
+            executable: "/usr/bin/pmset",
+            arguments: ["-g", "custom"],
+            timeout: 5.0
+        )
+        let fvResult = self.runCommand(
+            executable: "/usr/bin/fdesetup",
+            arguments: ["status"],
+            timeout: 4.0
+        )
+        let swUpdateResult = self.runCommand(
+            executable: "/usr/bin/defaults",
+            arguments: ["read", "/Library/Preferences/com.apple.SoftwareUpdate", "AutomaticallyInstallMacOSUpdates"],
+            timeout: 4.0
+        )
+        let pmsetOut = pmsetResult.exitCode == 0 ? pmsetResult.stdout : ""
+        let fvOut = fvResult.exitCode == 0 ? fvResult.stdout : nil
+        let swOut = swUpdateResult.exitCode == 0 ? swUpdateResult.stdout : nil
+        return Self.parseHostPower(
+            pmsetOutput: pmsetOut,
+            fileVaultOutput: fvOut,
+            autoOSUpdateOutput: swOut
+        )
+    }
+
+    private func readAPFSLocalSnapshotCount() -> Int {
+        let result = self.runCommand(
+            executable: "/usr/bin/tmutil",
+            arguments: ["listlocalsnapshots", "/"],
+            timeout: 5.0
+        )
+        guard result.exitCode == 0 else { return 0 }
+        return Self.parseAPFSSnapshotCount(result.stdout)
+    }
+
+    private func readProcessIdentity(pid: Int) -> (uid: Int, lstart: String)? {
+        let result = self.runCommand(
+            executable: "/bin/ps",
+            arguments: ["-p", String(pid), "-o", "uid=,lstart="],
+            environment: ["LC_ALL": "C"],
+            timeout: 3.0
+        )
+        let trimmed = result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard result.exitCode == 0, !trimmed.isEmpty else { return nil }
+        let parts = trimmed.split(maxSplits: 1, whereSeparator: \.isWhitespace)
+        guard parts.count == 2, let uid = Int(parts[0]) else { return nil }
+        let lstart = String(parts[1]).trimmingCharacters(in: .whitespaces)
+        guard !lstart.isEmpty else { return nil }
+        return (uid: uid, lstart: lstart)
+    }
+
+    private func readRunawayProcesses() -> [RunawayProcess] {
+        let result = self.runCommand(
+            executable: "/bin/ps",
+            arguments: ["-A", "-o", "pid=,uid=,%cpu=,rss=,state=,comm="],
+            environment: ["LC_ALL": "C"],
+            timeout: 5.0
+        )
+        guard result.exitCode == 0, !result.stdout.isEmpty else {
+            return []
+        }
+
+        let selfPID = Int(getpid())
+        var rows: [RunawaySample] = []
+        for rawLine in result.stdout.split(whereSeparator: \.isNewline) {
+            guard let parsed = Self.parsePSProcessLine(String(rawLine)) else {
+                continue
+            }
+            guard parsed.pid > 1,
+                  parsed.pid != selfPID,
+                  !Self.excludedRunawayProcessNames.contains(parsed.name)
+            else {
+                continue
+            }
+            rows.append(RunawaySample(
+                pid: parsed.pid,
+                uid: parsed.uid,
+                cpuPercent: parsed.cpuPercent,
+                memoryMB: parsed.memoryMB,
+                state: parsed.state,
+                name: parsed.name
+            ))
+        }
+
+        return self.evaluateRunawaySamples(rows)
+    }
+
+    /// Evaluates sampled processes against sustained high-CPU (>= 95%) or stuck (`U`) criteria.
+    /// Requires both consecutive hits (>= 2) and at least `minSustainedSeconds` elapsed since first seen,
+    /// preventing rapid manual refreshes from causing false-positive alerts.
+    public func evaluateRunawaySamples(
+        _ rows: [RunawaySample],
+        now: Date = Date(),
+        currentUID: Int = Int(getuid()),
+        minSustainedSeconds: TimeInterval = 30.0
+    ) -> [RunawayProcess] {
+        self.runawayLock.lock()
+        let previousCPU = self.highCPUTracker
+        let previousStuck = self.stuckTracker
+        var nextCPU: [Int: RunawayTrackEntry] = [:]
+        var nextStuck: [Int: RunawayTrackEntry] = [:]
+        var detected: [RunawayProcess] = []
+
+        for row in rows {
+            var cpuTriggered = false
+            if row.cpuPercent >= 95.0 {
+                let prev = previousCPU[row.pid]
+                let firstSeen = prev?.firstSeen ?? now
+                let hits = (prev?.hits ?? 0) + 1
+                nextCPU[row.pid] = RunawayTrackEntry(firstSeen: firstSeen, hits: hits)
+                if hits >= 2 && now.timeIntervalSince(firstSeen) >= minSustainedSeconds {
+                    cpuTriggered = true
+                }
+            }
+
+            var stuckTriggered = false
+            let isUserStuck = row.state.first == "U"
+                && row.uid >= 500
+                && !Self.spotlightHelperNames.contains(row.name)
+            if isUserStuck {
+                let prev = previousStuck[row.pid]
+                let firstSeen = prev?.firstSeen ?? now
+                let hits = (prev?.hits ?? 0) + 1
+                nextStuck[row.pid] = RunawayTrackEntry(firstSeen: firstSeen, hits: hits)
+                if hits >= 2 && now.timeIntervalSince(firstSeen) >= minSustainedSeconds {
+                    stuckTriggered = true
+                }
+            }
+
+            let reason: RunawayReason?
+            if cpuTriggered {
+                reason = .sustainedHighCPU
+            } else if stuckTriggered {
+                reason = .stuckState
+            } else {
+                reason = nil
+            }
+
+            if let reason {
+                detected.append(RunawayProcess(
+                    pid: row.pid,
+                    name: row.name,
+                    cpuPercent: row.cpuPercent,
+                    memoryMB: row.memoryMB,
+                    state: row.state,
+                    isCurrentUser: row.uid == currentUID,
+                    reason: reason
+                ))
+            }
+        }
+
+        self.highCPUTracker = nextCPU
+        self.stuckTracker = nextStuck
+        self.runawayLock.unlock()
+
+        detected.sort { lhs, rhs in
+            if lhs.cpuPercent != rhs.cpuPercent {
+                return lhs.cpuPercent > rhs.cpuPercent
+            }
+            if lhs.memoryMB != rhs.memoryMB {
+                return lhs.memoryMB > rhs.memoryMB
+            }
+            return lhs.pid < rhs.pid
+        }
+
+        return Array(detected.prefix(5))
+    }
+
+    private static func parsePSProcessLine(
+        _ line: String
+    ) -> (pid: Int, uid: Int, cpuPercent: Double, memoryMB: Int, state: String, name: String)? {
+        var index = line.startIndex
+        let end = line.endIndex
+
+        func nextToken() -> Substring? {
+            while index < end && line[index].isWhitespace {
+                index = line.index(after: index)
+            }
+            guard index < end else { return nil }
+            let start = index
+            while index < end && !line[index].isWhitespace {
+                index = line.index(after: index)
+            }
+            return line[start..<index]
+        }
+
+        guard let pidTok = nextToken(),
+              let uidTok = nextToken(),
+              let cpuTok = nextToken(),
+              let rssTok = nextToken(),
+              let stateTok = nextToken()
+        else {
+            return nil
+        }
+
+        while index < end && line[index].isWhitespace {
+            index = line.index(after: index)
+        }
+        guard index < end else { return nil }
+
+        guard let pid = Int(pidTok),
+              let uid = Int(uidTok),
+              let cpuPercent = Double(cpuTok),
+              let rssKB = Int(rssTok),
+              cpuPercent.isFinite
+        else {
+            return nil
+        }
+
+        let rawComm = String(line[index..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rawComm.isEmpty else { return nil }
+
+        let name: String
+        if rawComm.contains("/") {
+            let lastComponent = URL(fileURLWithPath: rawComm).lastPathComponent
+            name = lastComponent.isEmpty ? rawComm : lastComponent
+        } else {
+            name = rawComm
+        }
+
+        let memoryMB = max(0, Int((Double(rssKB) / 1024.0).rounded()))
+        return (
+            pid: pid,
+            uid: uid,
+            cpuPercent: max(0, cpuPercent),
+            memoryMB: memoryMB,
+            state: String(stateTok),
+            name: name
+        )
+    }
+
+    private func isDaemonLoaded() -> Bool {
+        let result = self.runCommand(
+            executable: "/bin/launchctl",
+            arguments: ["print", "system/\(Self.daemonLabel)"],
+            timeout: 5.0
+        )
+        return result.exitCode == 0
+    }
+
+    private func isInstalledDaemonOutdated() -> Bool {
+        guard let bundledScriptURL = self.locateBundledResource(filename: Self.scriptResourceName),
+              let bundledPlistURL = self.locateBundledResource(filename: Self.plistResourceName)
+        else {
+            return false
+        }
+        guard let bundledScript = try? Data(contentsOf: bundledScriptURL),
+              let installedScript = try? Data(contentsOf: URL(fileURLWithPath: Self.installedScriptPath)),
+              let bundledPlist = try? Data(contentsOf: bundledPlistURL),
+              let installedPlist = try? Data(contentsOf: URL(fileURLWithPath: Self.installedPlistPath))
+        else {
+            return true
+        }
+        return bundledScript != installedScript || bundledPlist != installedPlist
+    }
+
+    private func readDaemonMetrics(config: GuardConfig) -> [DaemonMetric] {
+        let targets: [(name: String, thresholdMB: Int)] = [
+            ("fseventsd", config.fseventsdMaxMB),
+            ("mds", config.mdsMaxMB),
+            ("mds_stores", config.mdsStoresMaxMB)
+        ]
+
+        var pidsByName: [String: [Int]] = [:]
+        var allTargetPIDs = Set<Int>()
+
+        for target in targets {
+            let pids = self.lookupPIDs(processName: target.name)
+            pidsByName[target.name] = pids
+            allTargetPIDs.formUnion(pids)
+        }
+
+        let topSamples = allTargetPIDs.isEmpty ? [:] : self.sampleProcessesWithSingleTop(targetPIDs: allTargetPIDs)
+
+        return targets.map { target in
+            let pids = pidsByName[target.name] ?? []
+            guard !pids.isEmpty else {
+                return DaemonMetric(
+                    name: target.name,
+                    pid: nil,
+                    memoryMB: 0,
+                    compressedMB: 0,
+                    state: "stopped",
+                    thresholdMB: target.thresholdMB
+                )
+            }
+
+            let matchingSamples = pids.compactMap { topSamples[$0] }
+            guard let best = matchingSamples.min(by: Self.isHigherPrioritySample) else {
+                return DaemonMetric(
+                    name: target.name,
+                    pid: pids.first,
+                    memoryMB: 0,
+                    compressedMB: 0,
+                    state: "unknown",
+                    thresholdMB: target.thresholdMB
+                )
+            }
+
+            return DaemonMetric(
+                name: target.name,
+                pid: best.pid,
+                memoryMB: best.memoryMB,
+                compressedMB: best.compressedMB,
+                state: best.state,
+                thresholdMB: target.thresholdMB
+            )
+        }
+    }
+
+    private func lookupPIDs(processName: String) -> [Int] {
+        let result = self.runCommand(
+            executable: "/usr/bin/pgrep",
+            arguments: ["-x", processName],
+            timeout: 5.0
+        )
+        guard result.exitCode == 0 else { return [] }
+        return result.stdout
+            .split(whereSeparator: \.isNewline)
+            .compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+    }
+
+    private func sampleProcessesWithSingleTop(targetPIDs: Set<Int>) -> [Int: TopProcessSample] {
+        let result = self.runCommand(
+            executable: "/usr/bin/top",
+            arguments: ["-l", "1", "-stats", "pid,mem,cmprs,state"],
+            timeout: 8.0
+        )
+        guard !result.stdout.isEmpty else { return [:] }
+
+        var samples: [Int: TopProcessSample] = [:]
+        var inProcessTable = false
+
+        for line in result.stdout.split(whereSeparator: \.isNewline) {
+            let tokens = line.split(whereSeparator: \.isWhitespace)
+            guard tokens.count >= 4 else { continue }
+
+            if !inProcessTable {
+                if tokens[0] == "PID" && tokens[1] == "MEM" {
+                    inProcessTable = true
+                }
+                continue
+            }
+
+            let pidText = String(tokens[0]).trimmingCharacters(in: CharacterSet(charactersIn: "*-+"))
+            guard let pid = Int(pidText), targetPIDs.contains(pid) else {
+                continue
+            }
+
+            let memoryMB = ByteFormatting.parseMemoryStringToMB(String(tokens[1]))
+            let compressedMB = ByteFormatting.parseMemoryStringToMB(String(tokens[2]))
+            let state = String(tokens[3])
+            samples[pid] = TopProcessSample(
+                pid: pid,
+                memoryMB: memoryMB,
+                compressedMB: compressedMB,
+                state: state
+            )
+        }
+
+        return samples
+    }
+
+    private static func isHigherPrioritySample(_ lhs: TopProcessSample, _ rhs: TopProcessSample) -> Bool {
+        let lhsStuck = lhs.state.lowercased() == "stuck"
+        let rhsStuck = rhs.state.lowercased() == "stuck"
+        if lhsStuck != rhsStuck {
+            return lhsStuck
+        }
+        if lhs.memoryMB != rhs.memoryMB {
+            return lhs.memoryMB > rhs.memoryMB
+        }
+        return lhs.pid < rhs.pid
+    }
+
+    private func requireBundledResource(filename: String) throws -> URL {
+        guard let url = self.locateBundledResource(filename: filename) else {
+            throw GuardActionError.missingResource(filename)
+        }
+        return url
+    }
+
+    private func locateBundledResource(filename: String) -> URL? {
+        let fileManager = FileManager.default
+        let fileURL = URL(fileURLWithPath: filename)
+        let stem = fileURL.deletingPathExtension().lastPathComponent
+        let ext = fileURL.pathExtension
+
+        func find(in bundle: Bundle) -> URL? {
+            let candidates: [URL?] = [
+                bundle.url(forResource: stem, withExtension: ext, subdirectory: "Resources"),
+                bundle.url(forResource: stem, withExtension: ext),
+                bundle.resourceURL?.appendingPathComponent("Resources").appendingPathComponent(filename),
+                bundle.resourceURL?.appendingPathComponent(filename)
+            ]
+            for candidate in candidates {
+                if let candidate, fileManager.fileExists(atPath: candidate.path) {
+                    return candidate
+                }
+            }
+            return nil
+        }
+
+        // 1. Check packaged .app Contents/Resources directly (avoids Bundle.module trap in custom .app layouts).
+        if let found = find(in: Bundle.main) {
+            return found
+        }
+
+        // 2. Check SPM resource bundle copied into .app/Contents/Resources/ or .app root.
+        let nestedBundleURLs: [URL?] = [
+            Bundle.main.resourceURL?.appendingPathComponent(Self.resourceBundleName),
+            Bundle.main.bundleURL.appendingPathComponent(Self.resourceBundleName)
+        ]
+        for bundleURL in nestedBundleURLs {
+            if let bundleURL,
+               let nestedBundle = Bundle(url: bundleURL),
+               let found = find(in: nestedBundle)
+            {
+                return found
+            }
+        }
+
+        // 3. Check enclosing class bundle (frameworks / test bundles).
+        if let found = find(in: Bundle(for: GuardService.self)) {
+            return found
+        }
+
+        // 4. Fallback to SwiftPM synthesized Bundle.module (swift run / swift test / Xcode).
+        return find(in: Bundle.module)
+    }
+
+    private func runOffMain<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            self.workQueue.async {
+                do {
+                    continuation.resume(returning: try work())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private func runPrivilegedShellScript(_ shellScript: String) throws -> String {
+        let escaped = Self.appleScriptEscape(shellScript)
+        let appleScript = "do shell script \"\(escaped)\" with administrator privileges\n"
+        // Feed AppleScript via stdin so privileged script contents are not exposed in `ps` argv.
+        let result = self.runCommand(
+            executable: "/usr/bin/osascript",
+            arguments: ["-"],
+            stdinData: Data(appleScript.utf8),
+            timeout: nil
+        )
+
+        if result.exitCode == 0 {
+            return result.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let combined = [result.stderr, result.stdout]
+            .filter { !$0.isEmpty }
+            .joined(separator: "\n")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = combined.lowercased()
+
+        if lower.contains("user canceled")
+            || lower.contains("user cancelled")
+            || combined.contains("-128")
+        {
+            throw GuardActionError.cancelled
+        }
+
+        throw GuardActionError.executionFailed(combined)
+    }
+
+    private func runCommand(
+        executable: String,
+        arguments: [String],
+        environment: [String: String]? = nil,
+        stdinData: Data? = nil,
+        timeout: TimeInterval? = nil
+    ) -> CommandResult {
+        let process = Process()
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        let inPipe: Pipe? = stdinData != nil ? Pipe() : nil
+
+        process.executableURL = URL(fileURLWithPath: executable)
+        process.arguments = arguments
+        if let environment {
+            process.environment = environment
+        }
+        process.standardInput = inPipe ?? FileHandle.nullDevice
+        process.standardOutput = outPipe
+        process.standardError = errPipe
+
+        let exitSemaphore = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            exitSemaphore.signal()
+        }
+
+        do {
+            try process.run()
+        } catch {
+            try? inPipe?.fileHandleForReading.close()
+            try? inPipe?.fileHandleForWriting.close()
+            try? outPipe.fileHandleForReading.close()
+            try? outPipe.fileHandleForWriting.close()
+            try? errPipe.fileHandleForReading.close()
+            try? errPipe.fileHandleForWriting.close()
+            return CommandResult(exitCode: -1, stdout: "", stderr: error.localizedDescription)
+        }
+
+        if let inPipe, let stdinData {
+            DispatchQueue.global(qos: .userInitiated).async {
+                try? inPipe.fileHandleForWriting.write(contentsOf: stdinData)
+                try? inPipe.fileHandleForWriting.close()
+            }
+        }
+
+        // Concurrently drain stdout and stderr to prevent 64KB pipe buffer deadlocks.
+        let group = DispatchGroup()
+        let stdoutBox = DataBox()
+        let stderrBox = DataBox()
+        let readQueue = DispatchQueue.global(qos: .userInitiated)
+
+        group.enter()
+        readQueue.async {
+            stdoutBox.data = (try? outPipe.fileHandleForReading.readToEnd()) ?? Data()
+            group.leave()
+        }
+
+        group.enter()
+        readQueue.async {
+            stderrBox.data = (try? errPipe.fileHandleForReading.readToEnd()) ?? Data()
+            group.leave()
+        }
+
+        var timedOut = false
+        if let timeout {
+            if exitSemaphore.wait(timeout: .now() + timeout) == .timedOut {
+                timedOut = true
+                if process.isRunning {
+                    process.terminate()
+                }
+                if exitSemaphore.wait(timeout: .now() + 1.0) == .timedOut && process.isRunning {
+                    kill(process.processIdentifier, SIGKILL)
+                    _ = exitSemaphore.wait(timeout: .now() + 1.0)
+                }
+            }
+        } else {
+            exitSemaphore.wait()
+        }
+
+        if timedOut {
+            _ = group.wait(timeout: .now() + 1.0)
+        } else {
+            group.wait()
+        }
+
+        try? outPipe.fileHandleForReading.close()
+        try? errPipe.fileHandleForReading.close()
+
+        let stdout = String(decoding: stdoutBox.data, as: UTF8.self)
+        let stderr = String(decoding: stderrBox.data, as: UTF8.self)
+        if timedOut {
+            return CommandResult(exitCode: -124, stdout: stdout, stderr: stderr.isEmpty ? "Command timed out" : stderr)
+        }
+        return CommandResult(exitCode: process.terminationStatus, stdout: stdout, stderr: stderr)
+    }
+
+    private static func unquoteConfigValue(_ raw: String) -> String {
+        guard !raw.isEmpty else { return "" }
+
+        if raw.hasPrefix("\"") {
+            var result = ""
+            var index = raw.index(after: raw.startIndex)
+            var escaping = false
+            while index < raw.endIndex {
+                let ch = raw[index]
+                if escaping {
+                    result.append(ch)
+                    escaping = false
+                } else if ch == "\\" {
+                    escaping = true
+                } else if ch == "\"" {
+                    return result
+                } else {
+                    result.append(ch)
+                }
+                index = raw.index(after: index)
+            }
+            return result
+        }
+
+        if raw.hasPrefix("'") {
+            let afterOpen = raw.index(after: raw.startIndex)
+            if let closeIndex = raw[afterOpen...].firstIndex(of: "'") {
+                return String(raw[afterOpen..<closeIndex])
+            }
+            return String(raw[afterOpen...])
+        }
+
+        if let commentIndex = raw.firstIndex(of: "#") {
+            return String(raw[..<commentIndex]).trimmingCharacters(in: .whitespaces)
+        }
+        return raw
+    }
+}

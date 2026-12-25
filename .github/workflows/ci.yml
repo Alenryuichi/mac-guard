@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-and-test:
+    name: Build, Test & Package (macOS)
+    runs-on: macos-14
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show toolchain info
+        run: |
+          sw_vers
+          swift --version
+
+      - name: Validate shell scripts
+        run: |
+          bash -n scripts/package-app.sh
+          bash -n Sources/MacGuardCore/Resources/macguard-watchdog.sh
+
+      - name: Run Swift unit tests
+        run: swift test
+
+      - name: Package MacGuard.app
+        run: ./scripts/package-app.sh
+
+      - name: Archive MacGuard.app bundle
+        run: |
+          mkdir -p build/artifacts
+          ditto -c -k --sequesterRsrc --keepParent build/MacGuard.app build/artifacts/MacGuard-macos.zip
+
+      - name: Upload MacGuard.app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MacGuard-macos
+          path: build/artifacts/MacGuard-macos.zip
+          if-no-files-found: error

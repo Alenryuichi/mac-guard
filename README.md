@@ -1,0 +1,180 @@
+<div align="center">
+  <img src="assets/AppIconPreview.png" width="120" height="120" alt="MacGuard App Icon" />
+
+  <h1>MacGuard</h1>
+
+  <p>
+    <strong>Keep your 24/7 Mac &amp; AI agent host alive, fast, and self-healing.</strong><br />
+    A minimalist, zero-dependency native SwiftUI menu bar guardian for macOS 13+.
+  </p>
+
+  <p>
+    <a href="https://www.apple.com/macos/"><img src="https://img.shields.io/badge/macOS-13%2B-000000?logo=apple&logoColor=white" alt="macOS 13+" /></a>
+    <a href="https://swift.org/"><img src="https://img.shields.io/badge/Swift-5.9%2B-F05138?logo=swift&logoColor=white" alt="Swift 5.9+" /></a>
+    <a href="#architecture--security"><img src="https://img.shields.io/badge/dependencies-0-2EA043" alt="Zero Dependencies" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-0969DA" alt="MIT License" /></a>
+  </p>
+
+  <p>
+    <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
+  </p>
+</div>
+
+<p align="center">
+  <img src="assets/screenshot-hero.png" width="100%" alt="MacGuard UI: Light Overview, Dark Overview, and 24x7 Host Readiness" />
+</p>
+
+---
+
+MacGuard lives quietly in your macOS menu bar (`LSUIElement`), built for developers, creators, and always-on Mac mini / Mac Studio / plugged-in MacBook hosts. Written in pure Swift with zero third-party packages.
+
+## Why MacGuard?
+
+Always-on Macs running builds, Docker, Git worktrees, or 24/7 AI coding agents fail in predictable ways that generic system monitors only show *after* your machine freezes:
+
+- **Filesystem & Spotlight daemon storms**: High-churn builds and agent workspaces drive `fseventsd`, `mds`, and `mds_stores` into multi-gigabyte memory leaks or `stuck` kernel waits that lock up the entire UI. MacGuard watches them every 5 minutes, verifies sustained anomalies, and cleanly restarts only the offending system daemon.
+- **Silent sleep & midnight reboots**: Plugged-in Macs fall asleep, drop SSH/agent sessions, or reboot overnight for macOS updates. MacGuard combines rootless Keep Awake (`IOPMAssertion`), a 24×7 Host readiness audit (`pmset`, FileVault, auto-update reboots), and automatic post-reboot Webhook alerts (`NOTIFY_ON_BOOT=1`).
+- **Invisible disk & APFS traps**: Local Time Machine APFS snapshots and external build-drive Spotlight indexes silently consume SSD space. MacGuard tracks real non-purgeable free space across every mounted volume, thins snapshots safely in one click, and lets you toggle or purge Spotlight per drive.
+
+## Feature Matrix
+
+| Capability | What It Does | Privileges |
+| --- | --- | --- |
+| **Restrained Menu Bar Telemetry** | Compact Braun-inspired `24` status badge with live health LED + monospaced `CPU%`, optional `RAM%`, and live `↑↓` network speed. Zero width jitter, no Dock icon. | Standard user |
+| **System, Thermal, Uptime & Battery** | 2-second Mach/sysctl/IOKit sampling for CPU (User/Sys), RAM, Swap, system uptime (`kern.boottime`), thermal throttling badge (`ProcessInfo.thermalState`), and MacBook-only battery telemetry (charge, temperature, warm & >24h full-charge alerts). | Standard user |
+| **Rootless Keep Awake** | Instant 3-way toggle (`Off` / `AC` / `Always`) via native `IOPMAssertion`, optional display sleep, and automatic pause below a battery floor (15% / 20% / 30%). | Standard user |
+| **24×7 Host Readiness Audit** | Dedicated **24×7 Host** tab auditing AC `pmset` sleep/disksleep/womp/autorestart, FileVault pre-boot lock awareness, automatic macOS update reboots, and daemon/login readiness—with one-click AC 24×7 power optimization. | Admin on apply |
+| **Daemon Watchdog & Reboot Alerts** | Runs silently every 5 minutes to clean overgrown or `stuck` `fseventsd`, `mds`, and `mds_stores` (with recheck + cooldown), and sends an automatic notification/Webhook after unexpected system reboots (`NOTIFY_ON_BOOT=1`). | Admin on install |
+| **All-Volume Disk & APFS Snapshots** | Monitors real non-purgeable free space across `/` and all mounted writable external volumes, detects APFS local snapshots (`tmutil`), and offers safe one-click snapshot thinning without touching user files. | Admin on thin |
+| **Runaway Process Alerts** | Surfaces sustained high-CPU or `stuck` processes only when detected (zero UI noise normally), offering a safe one-click **End** action for current-user processes. | Standard user |
+| **Per-Volume Spotlight Control** | Toggle Spotlight indexing on every local/external drive, erase/rebuild index caches (`mdutil -E`), and protect `/` with inline confirmation guards. | Admin on change |
+| **Remote Webhook Alerts** | Sends structured alerts to **Feishu / Lark**, **Slack**, **Discord**, or **Generic JSON** webhooks over HTTPS, with one-click clipboard paste and connectivity tests (including saved `0600` host webhooks). | Admin on save |
+| **Bilingual UI & Watchdog** | Native English and Simplified Chinese (`Follow System` / `English` / `简体中文`) with live hot-switching and synced daemon notification/webhook language (`LANGUAGE=en\|zh`). | Standard user |
+
+## Architecture & Security
+
+MacGuard is structured as a pure Swift Package (`MacGuardCore` library + `MacGuard` SwiftUI app) with **zero external dependencies**:
+
+```text
+mac-guard/
+├── Package.swift
+├── Makefile
+├── LICENSE
+├── README.md
+├── README.zh-CN.md
+├── .github/workflows/ci.yml                 # macOS CI: bash -n, swift test, package & artifact upload
+├── assets/
+│   ├── AppIconSource.png                    # Master 1024x1024 icon artwork (Braun 24/7 split-flap motif)
+│   ├── AppIconPreview.png                   # Rendered macOS HIG squircle icon preview
+│   └── screenshot-hero.png                  # Light/Dark Overview & 24x7 Host UI showcase
+├── scripts/
+│   ├── generate-icon.swift                  # Applies macOS HIG squircle mask & builds multi-size AppIcon.icns
+│   └── package-app.sh                       # Release build, icon generation, Info.plist, xattr clean & codesign
+├── Sources/
+│   ├── MacGuardCore/                        # Pure core: telemetry, KeepAwake, Webhook, LaunchDaemon/Spotlight
+│   │   ├── Models.swift
+│   │   ├── SystemMetricsCollector.swift
+│   │   ├── KeepAwakeController.swift
+│   │   ├── WebhookNotifier.swift
+│   │   ├── GuardService.swift
+│   │   └── Resources/
+│   │       ├── macguard-watchdog.sh
+│   │       ├── macguard-watchdog.conf
+│   │       └── io.github.macguard.watchdog.plist
+│   └── MacGuard/                            # Native macOS 13+ SwiftUI MenuBarExtra UI
+│       ├── MacGuardApp.swift
+│       ├── L10n.swift
+│       ├── GuardViewModel.swift
+│       ├── MenuBarLabelView.swift
+│       ├── PopoverContentView.swift
+│       └── SettingsSubView.swift
+└── Tests/
+    └── MacGuardTests/                       # Unit tests for MacGuardCore
+```
+
+### Security & Reliability Principles
+
+- **Never kills user apps automatically**: Swap pressure, low disk space, and runaway user processes trigger warnings only; user processes are terminated only when you explicitly click **End**.
+- **Strict privilege separation**: Telemetry, Keep Awake (`IOPMAssertion`), and UI run unprivileged. Native macOS administrator authorization is requested only for LaunchDaemon installation, policy writes, Spotlight changes, APFS snapshot thinning, Webhook storage, and AC 24×7 `pmset` power settings (`sleep`/`disksleep`/`womp`, plus `autorestart` on desktop Macs).
+- **Hardened secret handling**: Webhook URLs must use `https://`, are **never** written to `UserDefaults`, and are saved exclusively to a root-owned `0600` host file. The UI clears the input field immediately after saving.
+- **Anti-flap daemon restarts**: Before restarting an oversized `fseventsd` / `mds` / `mds_stores` process, the watchdog re-samples after a recheck delay and enforces a configurable per-daemon cooldown window.
+- **Clean sleep assertion release**: `KeepAwakeController` releases all power assertions cleanly when switching modes, falling below battery floor, or quitting MacGuard.
+
+## Requirements
+
+- **macOS 13.0 (Ventura)** or later (Apple Silicon & Intel)
+- **Swift 5.9+** (Xcode 15+ or matching Command Line Tools)
+
+## Quick Start: Build & Install
+
+```bash
+# Run unit tests
+make test
+
+# Debug build
+make build
+
+# Build release binary and package signed build/MacGuard.app
+make app
+
+# Build and launch build/MacGuard.app
+make run
+
+# Package and install to /Applications/MacGuard.app
+make install
+
+# Clean build artifacts
+make clean
+```
+
+### Customizing Bundle ID, Version & Signing Identity
+
+`scripts/package-app.sh` supports environment variable overrides for forks, enterprise distribution, or Developer ID notarization:
+
+```bash
+BUNDLE_ID="com.example.macguard" \
+APP_VERSION="1.0.0" \
+SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
+./scripts/package-app.sh
+```
+
+By default, `BUNDLE_ID` is `io.github.macguard.app` and `SIGN_IDENTITY` is `-` (ad-hoc local signing).
+
+> **Note on Launch at Login**: `SMAppService.mainApp` requires MacGuard to be packaged and installed in `/Applications/MacGuard.app` (via `make install`).
+
+## Watchdog Deployment Paths
+
+When you click **Install Watchdog** inside MacGuard (prompting for macOS administrator authorization), the background daemon assets are installed to standard system locations:
+
+| Purpose | Path |
+| --- | --- |
+| Watchdog script | `/usr/local/libexec/macguard-watchdog.sh` |
+| Watchdog policy config | `/usr/local/etc/macguard-watchdog.conf` |
+| Webhook secret config (`0600`) | `/usr/local/etc/macguard-watchdog.webhook` |
+| LaunchDaemon plist | `/Library/LaunchDaemons/io.github.macguard.watchdog.plist` |
+| Runtime log | `/var/log/macguard-watchdog.log` |
+
+To remove everything cleanly, open **Preferences → Daemon Service** and click **Uninstall**.
+
+## Remote Webhook Alerts
+
+MacGuard supports pushing background watchdog alerts to:
+
+- **Feishu / Lark** (`feishu`)
+- **Slack** (`slack`)
+- **Discord** (`discord`)
+- **Generic JSON** (`generic` — posts JSON payload containing `title`, `message`, and timestamp metadata)
+
+### Setup
+
+1. Open MacGuard → **Preferences** (gear icon) → **Webhook Alerts**.
+2. Choose your **Provider**.
+3. Paste your `https://` Webhook URL into the secure input field (or click **Paste**).
+4. Click **Send Test** to verify delivery directly.
+5. Click **Save Webhook** (prompts for admin approval to write the root-only `0600` file; the URL input is cleared on success and status switches to **Configured (0600)**).
+
+Click **Clear** at any time to remove the host webhook configuration.
+
+## License
+
+Released under the [MIT License](LICENSE). Copyright © 2026 MacGuard Contributors.
