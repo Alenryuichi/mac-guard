@@ -75,7 +75,8 @@ mac-guard/
 ├── assets/
 │   ├── AppIconSource.png                    # Master 1024x1024 icon artwork (Braun 24/7 split-flap motif)
 │   ├── AppIconPreview.png                   # Rendered macOS HIG squircle icon preview
-│   └── screenshot-hero.png                  # Light/Dark Overview & 24x7 Host UI showcase
+│   ├── screenshot-hero.png                  # Light/Dark Overview & 24x7 Host UI showcase (EN)
+│   └── screenshot-hero-zh.png               # Light/Dark Overview & 24x7 Host UI showcase (ZH)
 ├── scripts/
 │   ├── generate-icon.swift                  # Applies macOS HIG squircle mask & builds multi-size AppIcon.icns
 │   └── package-app.sh                       # Release build, icon generation, Info.plist, xattr clean & codesign

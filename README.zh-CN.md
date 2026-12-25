@@ -23,7 +23,7 @@
 </div>
 
 <p align="center">
-  <img src="assets/screenshot-hero.png" width="100%" alt="MacGuard 浅色概览、深色概览与 24×7 主机就绪度界面展示" />
+  <img src="assets/screenshot-hero-zh.png" width="100%" alt="MacGuard 浅色概览、深色概览与 24×7 主机就绪度界面展示" />
 </p>
 
 ---
@@ -75,7 +75,8 @@ mac-guard/
 ├── assets/
 │   ├── AppIconSource.png                    # 1024x1024 母版图标（Braun 24/7 翻页钟风格）
 │   ├── AppIconPreview.png                   # macOS HIG 圆角矩形图标预览
-│   └── screenshot-hero.png                  # 浅色/深色概览与 24×7 主机页界面展示
+│   ├── screenshot-hero.png                  # 英文版浅色/深色概览与 24×7 主机页展示
+│   └── screenshot-hero-zh.png               # 中文版浅色/深色概览与 24×7 主机页展示
 ├── scripts/
 │   ├── generate-icon.swift                  # 生成 macOS HIG 图标与多尺寸 AppIcon.icns
 │   └── package-app.sh                       # Release 构建、图标打包、Info.plist、去隔离与签名
