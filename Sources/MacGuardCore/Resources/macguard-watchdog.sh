@@ -21,6 +21,7 @@ LOG_FILE="/var/log/macguard-watchdog.log"
 LOG_MAX_BYTES=2097152
 
 CONFIG_FILE="/usr/local/etc/macguard-watchdog.conf"
+HELPER_BIN="/usr/local/libexec/macguard-helper"
 WEBHOOK_FILE="/usr/local/etc/macguard-watchdog.webhook"
 WEBHOOK_PROVIDER=""
 WEBHOOK_URL=""
@@ -318,11 +319,12 @@ else
     echo "Refusing symlink state dir: $STATE_DIR" >&2
     exit 1
   fi
-  install -d -m 700 -o root -g wheel "$STATE_DIR"
+  install -d -m 755 -o root -g wheel "$STATE_DIR"
   if [ "$(stat -f%u "$STATE_DIR" 2>/dev/null || echo -1)" -ne 0 ]; then
     echo "Refusing non-root state dir: $STATE_DIR" >&2
     exit 1
   fi
+  chmod 755 "$STATE_DIR" 2>/dev/null || true
 fi
 LOCK_DIR="${STATE_DIR}/run.lock"
 
@@ -709,26 +711,79 @@ check_boot_notification() {
   fi
 }
 
-# Single-pass `top` snapshot cache so checking fseventsd, mds, and mds_stores takes ~1s total instead of 3x top calls.
+# Native `<5ms` libproc helper fast-path (when root & root-owned non-symlink helper exists),
+# falling back automatically to a single-pass `top` snapshot when non-root or unavailable.
+HELPER_SNAPSHOT=""
 TOP_SNAPSHOT=""
 
+can_use_native_helper() {
+  [ "$(id -u)" -eq 0 ] || return 1
+  [ -f "$HELPER_BIN" ] && [ ! -L "$HELPER_BIN" ] && [ -x "$HELPER_BIN" ] || return 1
+  [ "$(stat -f%u "$HELPER_BIN" 2>/dev/null || echo -1)" -eq 0 ] || return 1
+  return 0
+}
+
 refresh_top_snapshot() {
+  HELPER_SNAPSHOT=""
+  TOP_SNAPSHOT=""
+  if can_use_native_helper; then
+    local helper_out=""
+    if [ "$DRY_RUN" -eq 0 ]; then
+      helper_out="$("$HELPER_BIN" sample-daemons --write-state "${STATE_DIR}/state.json" 2>/dev/null || true)"
+    else
+      helper_out="$("$HELPER_BIN" sample-daemons 2>/dev/null || true)"
+    fi
+    if [ -n "$helper_out" ]; then
+      HELPER_SNAPSHOT="$helper_out"
+      return 0
+    fi
+  fi
   TOP_SNAPSHOT="$(/usr/bin/top -l 1 -stats pid,mem,cmprs,state 2>/dev/null || true)"
 }
 
 # Sample the highest-memory (or stuck) instance of a daemon: pid mem_raw mem_mb cmprs_raw state
-# Pass "fresh" as $2 during recheck to force a new `top` sample.
+# Pass "fresh" as $2 during recheck to force a new snapshot.
 sample_proc() {
   local name="$1"
   local mode="${2:-cached}"
+
+  if [ "$mode" = "fresh" ] || { [ -z "$HELPER_SNAPSHOT" ] && [ -z "$TOP_SNAPSHOT" ]; }; then
+    refresh_top_snapshot
+  fi
+
+  if [ -n "$HELPER_SNAPSHOT" ]; then
+    local hline h_pid h_mem_mb h_cmprs_mb h_state
+    hline="$(printf '%s\n' "$HELPER_SNAPSHOT" | /usr/bin/awk -F '\t' -v target="$name" '
+      $1 == target && NF >= 5 {
+        print $2, $3, $4, $5
+        exit
+      }
+    ')"
+    if [ -z "$hline" ]; then
+      return 1
+    fi
+    read -r h_pid h_mem_mb h_cmprs_mb h_state <<< "$hline"
+    if ! [[ "$h_pid" =~ ^[0-9]+$ ]] || [ "$h_pid" -le 0 ]; then
+      return 1
+    fi
+    if ! [[ "$h_mem_mb" =~ ^[0-9]+$ ]]; then
+      return 1
+    fi
+    if ! [[ "$h_cmprs_mb" =~ ^[0-9]+$ ]]; then
+      h_cmprs_mb=0
+    fi
+    printf '%s %sM %s %sM %s\n' "$h_pid" "$h_mem_mb" "$h_mem_mb" "$h_cmprs_mb" "$h_state"
+    return 0
+  fi
+
   local pids pid line mem_raw cmprs_raw state mem_mb
   pids="$(pgrep -x "$name" 2>/dev/null || true)"
   if [ -z "$pids" ]; then
     return 1
   fi
 
-  if [ "$mode" = "fresh" ] || [ -z "$TOP_SNAPSHOT" ]; then
-    refresh_top_snapshot
+  if [ -z "$TOP_SNAPSHOT" ]; then
+    TOP_SNAPSHOT="$(/usr/bin/top -l 1 -stats pid,mem,cmprs,state 2>/dev/null || true)"
   fi
 
   local best_pid="" best_raw="" best_mb=-1 best_cmprs="" best_state=""

@@ -51,7 +51,6 @@ jobs:
         run: |
           bash -n scripts/package-app.sh
           bash -n Sources/MacGuardCore/Resources/macguard-watchdog.sh
-          bash -n Sources/MacGuardCore/Resources/macguard-clamshell.sh
 
       - name: Run Swift unit tests
         run: swift test

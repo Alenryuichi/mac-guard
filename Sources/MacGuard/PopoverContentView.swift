@@ -96,17 +96,11 @@ struct PopoverContentView: View {
                 self.dashboardView
             }
         }
-        // Strict fixed size prevents macOS MenuBarExtra(.window) from resizing and detaching
-        // below the menu bar when banners appear/dismiss or when switching to Preferences.
+        // Strict fixed size keeps NSPopover geometry rock-solid when banners appear/dismiss
+        // or when switching to Preferences. NSPopover already provides native vibrancy material,
+        // so we use a single subtle tint instead of stacking a second `.regularMaterial` blur.
         .frame(width: 340, height: 540)
-        .background(.regularMaterial)
-        .background(Color(nsColor: .windowBackgroundColor).opacity(0.55))
-        .onAppear {
-            self.viewModel.setPopoverOpen(true)
-        }
-        .onDisappear {
-            self.viewModel.setPopoverOpen(false)
-        }
+        .background(Color(nsColor: .windowBackgroundColor).opacity(0.28))
     }
 
     private var dashboardView: some View {
@@ -116,8 +110,8 @@ struct PopoverContentView: View {
             Divider().opacity(0.6)
 
             // Pinned above ScrollView so busy/success/error feedback is always visible regardless of scroll offset.
-            if let statusBanner = self.activeBanner {
-                statusBanner
+            if self.hasActiveBanner {
+                self.activeBanner
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
                 Divider().opacity(0.45)
@@ -250,7 +244,7 @@ struct PopoverContentView: View {
                     isDisabled: self.viewModel.isBusy || self.viewModel.isRefreshingGuard
                 ) {
                     Task {
-                        await self.viewModel.refreshGuardNow()
+                        await self.viewModel.refreshGuardNow(full: true, isHostTabVisible: true, forceFresh: true)
                     }
                 }
 
@@ -330,26 +324,25 @@ struct PopoverContentView: View {
 
     // MARK: - Feedback Banner
 
-    private var activeBanner: AnyView? {
+    private var hasActiveBanner: Bool {
+        self.viewModel.isBusy || self.viewModel.bannerMessage != nil
+    }
+
+    @ViewBuilder
+    private var activeBanner: some View {
         if self.viewModel.isBusy {
-            return AnyView(
-                FeedbackBannerView(
-                    message: self.viewModel.busyMessage ?? self.l10n.busyFallback,
-                    style: .busy,
-                    onDismiss: nil
-                )
+            FeedbackBannerView(
+                message: self.viewModel.busyMessage ?? self.l10n.busyFallback,
+                style: .busy,
+                onDismiss: nil
+            )
+        } else if let banner = self.viewModel.bannerMessage {
+            FeedbackBannerView(
+                message: banner.text,
+                style: banner.isError ? .error : .success,
+                onDismiss: { self.viewModel.dismissBanner() }
             )
         }
-        if let banner = self.viewModel.bannerMessage {
-            return AnyView(
-                FeedbackBannerView(
-                    message: banner.text,
-                    style: banner.isError ? .error : .success,
-                    onDismiss: { self.viewModel.dismissBanner() }
-                )
-            )
-        }
-        return nil
     }
 
     // MARK: - System Metrics Card
@@ -1384,18 +1377,22 @@ struct ThinProgressBar: View {
     let ratio: Double
     let color: Color
 
+    private var quantizedRatio: Double {
+        let clamped = min(1.0, max(0.0, self.ratio))
+        return (clamped * 100.0).rounded() / 100.0
+    }
+
     var body: some View {
-        GeometryReader { proxy in
-            let clamped = min(1.0, max(0.0, self.ratio))
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(Color.primary.opacity(0.08))
-                Capsule()
-                    .fill(self.color)
-                    .frame(width: max(clamped > 0 ? 3 : 0, proxy.size.width * clamped))
-                    .animation(.easeOut(duration: 0.25), value: clamped)
-            }
+        let progress = self.quantizedRatio
+        ZStack(alignment: .leading) {
+            Capsule()
+                .fill(Color.primary.opacity(0.08))
+            Rectangle()
+                .fill(self.color)
+                .scaleEffect(x: progress, y: 1.0, anchor: .leading)
+                .animation(.easeOut(duration: 0.25), value: progress)
         }
+        .clipShape(Capsule())
         .frame(height: 4)
     }
 }

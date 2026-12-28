@@ -42,9 +42,9 @@ Always-on Macs running builds, Docker, Git worktrees, or 24/7 AI coding agents f
 
 | Capability | What It Does | Privileges |
 | --- | --- | --- |
-| **Restrained Menu Bar Telemetry** | Compact Braun-inspired `24` status badge with live health LED + monospaced `CPU%`, optional `RAM%`, and live `↑↓` network speed. Zero width jitter, no Dock icon. | Standard user |
-| **System, Thermal, Uptime & Battery** | 2-second Mach/sysctl/IOKit sampling for CPU (User/Sys), RAM, Swap, system uptime (`kern.boottime`), thermal throttling badge (`ProcessInfo.thermalState`), and MacBook-only battery telemetry (charge, temperature, warm & >24h full-charge alerts). | Standard user |
-| **Rootless Keep Awake & Closed-Display Mode** | Instant 3-way toggle (`Off` / `AC` / `Always`) via native `IOPMAssertion`, optional display sleep, battery floor protection (15% / 20% / 30%), plus optional MacBook **Closed-Display Mode** (`pmset -a disablesleep 1`) backed by an on-demand 15s root safety guard that auto-restores sleep on AC unplug, critical battery drain, or severe overheating. | User / Admin for Closed-Display |
+| **Restrained Menu Bar Telemetry** | Pure AppKit `NSStatusItem` + cached `@2x` Braun `24` badge with live health LED + deduplicated monospaced `CPU%`, optional `RAM%`, and live `↑↓` network speed. Truly lazy `NSPopover` (zero SwiftUI view tree in RAM when closed), screen-sleep/lock pause, no Dock icon. | Standard user |
+| **System, Thermal, Uptime & Battery** | Ultra-light Mach/`sysctl`/`statfs(2)`/IOKit sampling (zero CacheDelete XPC on fast ticks, cached `kern.boottime` & `AppleSmartBattery` handle, timer coalescing tolerance) for CPU (User/Sys), RAM, Swap, uptime, thermal throttling badge, and MacBook battery health/temperature alerts. | Standard user |
+| **Rootless Keep Awake & Closed-Display Mode** | Instant 3-way toggle (`Off` / `AC` / `Always`) via native `IOPMAssertion` + event-driven `IOPSNotificationCreateRunLoopSource`, optional display sleep, battery floor protection (15% / 20% / 30%), plus optional MacBook **Closed-Display Mode** (`pmset -a disablesleep 1`) backed by a zero-polling `<10ms` event-driven root safety guard (`/usr/local/libexec/macguard-helper clamshell-guard`) that auto-restores sleep immediately on AC unplug, critical battery drain, or severe overheating. | User / Admin for Closed-Display |
 | **24×7 Host Readiness & One-Click Apply All** | Dedicated **24×7 Host** tab auditing AC-only `pmset -c` hardening (`sleep`/`disksleep`/`womp`/`standby`/`autopoweroff`/`ttyskeepawake`/`tcpkeepalive`), watchdog & login item, installed daemon SHA-256 sync & POSIX audit, automatic macOS update reboots, MacBook Closed-Display Mode, FileVault, and read-only SSH/Screen Sharing status — with **Apply All 24×7 Settings** completing all pending actionable items in a single admin prompt (never alters FileVault or remote sharing services). | Admin on apply |
 | **Daemon Watchdog, Reboot Alerts & Heartbeat** | Runs silently every 5 minutes to clean overgrown or `stuck` `fseventsd`, `mds`, and `mds_stores` (with recheck + cooldown), sends post-reboot alerts (`NOTIFY_ON_BOOT=1`), and optionally pings an external dead-man's-switch Heartbeat (Healthchecks.io / Uptime Kuma / Custom HTTPS, `0600` secret). | Admin on install/save |
 | **All-Volume Disk & APFS Snapshots** | Monitors real non-purgeable free space across `/` and all mounted writable external volumes, detects APFS local snapshots (`tmutil`), and offers safe one-click snapshot thinning without touching user files. | Admin on thin |
@@ -84,9 +84,11 @@ mac-guard/
 │   ├── generate-icon.swift                  # Applies macOS HIG squircle mask & builds multi-size AppIcon.icns
 │   └── package-app.sh                       # Release build, icon generation, Info.plist, xattr clean & codesign
 ├── Sources/
-│   ├── MacGuardCore/                        # Pure core: telemetry, KeepAwake, Webhook, Heartbeat, audits, LaunchDaemon
+│   ├── MacGuardCore/                        # Pure core: telemetry, libproc/IOKit inspectors, KeepAwake, Webhook, Heartbeat, event-driven clamshell guard
 │   │   ├── Models.swift
 │   │   ├── SystemMetricsCollector.swift
+│   │   ├── NativeProcessInspector.swift
+│   │   ├── ClamshellEventGuard.swift
 │   │   ├── KeepAwakeController.swift
 │   │   ├── WebhookNotifier.swift
 │   │   ├── HeartbeatSupport.swift
@@ -98,12 +100,12 @@ mac-guard/
 │   │       ├── macguard-watchdog.sh
 │   │       ├── macguard-watchdog.conf
 │   │       ├── io.github.macguard.watchdog.plist
-│   │       ├── macguard-clamshell.sh
 │   │       └── io.github.macguard.clamshell.plist
-│   ├── MacGuardCLI/                         # Headless read-only companion CLI (`macguard-cli`)
+│   ├── MacGuardCLI/                         # Headless companion CLI (`macguard-cli`) & root helper (`macguard-helper`)
 │   │   └── MacGuardCLIMain.swift
-│   └── MacGuard/                            # Native macOS 13+ SwiftUI MenuBarExtra UI
+│   └── MacGuard/                            # Native macOS 13+ AppKit NSStatusItem + lazy SwiftUI NSPopover UI
 │       ├── MacGuardApp.swift
+│       ├── StatusBarController.swift
 │       ├── L10n.swift
 │       ├── GuardViewModel.swift
 │       ├── MenuBarLabelView.swift
@@ -189,10 +191,12 @@ When you click **Install Watchdog** inside MacGuard (prompting for macOS adminis
 | Purpose | Path |
 | --- | --- |
 | Watchdog script | `/usr/local/libexec/macguard-watchdog.sh` |
+| Root native helper (`0755 root:wheel`) | `/usr/local/libexec/macguard-helper` |
 | Watchdog policy config | `/usr/local/etc/macguard-watchdog.conf` |
 | Webhook secret config (`0600`) | `/usr/local/etc/macguard-watchdog.webhook` |
 | Heartbeat secret config (`0600`) | `/usr/local/etc/macguard-watchdog.heartbeat` |
 | LaunchDaemon plist | `/Library/LaunchDaemons/io.github.macguard.watchdog.plist` |
+| Runtime daemon metrics snapshot (`0644`) | `/var/run/macguard-watchdog/state.json` |
 | Runtime log | `/var/log/macguard-watchdog.log` |
 | Bundled companion CLI | `/Applications/MacGuard.app/Contents/MacOS/macguard-cli` |
 

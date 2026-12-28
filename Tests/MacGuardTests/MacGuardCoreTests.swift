@@ -809,12 +809,18 @@ final class MacGuardCoreTests: XCTestCase {
         let installScript = GuardService.buildInstallDaemonScript(
             scriptSourcePath: "/Applications/MacGuard.app/Contents/Resources/macguard-watchdog.sh",
             plistSourcePath: "/Applications/MacGuard.app/Contents/Resources/io.github.macguard.watchdog.plist",
+            helperSourcePath: "/Applications/MacGuard.app/Contents/MacOS/macguard-cli",
             defaultConfigContent: GuardConfig.defaults.serialize() + "\n",
             overwriteExistingConfig: true,
             targetLogPath: GuardService.defaultLogPath,
             runNow: true,
             language: "zh"
         )
+        XCTAssertTrue(installScript.contains("install -m 755 -o root -g wheel '/Applications/MacGuard.app/Contents/MacOS/macguard-cli' \"$tmp_helper\""))
+        XCTAssertTrue(installScript.contains("mv -f \"$tmp_helper\" '/usr/local/libexec/macguard-helper'"))
+        let helperInstallRange = try XCTUnwrap(installScript.range(of: "mv -f \"$tmp_helper\" '/usr/local/libexec/macguard-helper'"))
+        let runNowRange = try XCTUnwrap(installScript.range(of: "--now --lang zh"))
+        XCTAssertLessThan(helperInstallRange.lowerBound, runNowRange.lowerBound, "macguard-helper must be installed before --now")
         let saveConfigScript = GuardService.buildSaveConfigScript(
             serializedConfig: GuardConfig.defaults.serialize() + "\n"
         )
@@ -936,17 +942,18 @@ final class MacGuardCoreTests: XCTestCase {
             installDaemon: true,
             scriptSourcePath: "/Applications/MacGuard.app/Contents/Resources/macguard-watchdog.sh",
             plistSourcePath: "/Applications/MacGuard.app/Contents/Resources/io.github.macguard.watchdog.plist",
+            helperSourcePath: "/Applications/MacGuard.app/Contents/MacOS/macguard-cli",
             defaultConfigContent: GuardConfig.defaults.serialize() + "\n",
             overwriteExistingConfig: true,
             targetLogPath: GuardService.defaultLogPath,
             language: "zh",
             disableAutoUpdate: true,
             enableClosedDisplay: true,
-            clamshellScriptSourcePath: "/Applications/MacGuard.app/Contents/Resources/macguard-clamshell.sh",
             clamshellPlistSourcePath: "/Applications/MacGuard.app/Contents/Resources/io.github.macguard.clamshell.plist",
             resyncInstalledDaemons: true,
             resyncWatchdog: true,
             resyncClamshell: true,
+            resyncHelper: true,
             repairPermissionsOnly: true
         )
 
@@ -962,12 +969,14 @@ final class MacGuardCoreTests: XCTestCase {
         XCTAssertFalse(fullScript.contains("pmset -b"))
         XCTAssertTrue(fullScript.contains("umask 022"))
         XCTAssertTrue(fullScript.contains("chmod a+rX "))
+        XCTAssertTrue(fullScript.contains("/usr/local/libexec/macguard-helper"))
         XCTAssertTrue(fullScript.contains("/bin/launchctl bootstrap system"))
         XCTAssertTrue(fullScript.contains("AutomaticallyInstallMacOSUpdates -bool false"))
         XCTAssertTrue(fullScript.contains("MACGUARD_AUTO_UPDATE=OK"))
         XCTAssertTrue(fullScript.contains("MACGUARD_AUTO_UPDATE=FALLBACK"))
         XCTAssertTrue(fullScript.contains("/usr/bin/pmset -a disablesleep 1"))
         XCTAssertTrue(fullScript.contains("system/io.github.macguard.clamshell"))
+        XCTAssertTrue(fullScript.contains("rm -f '/usr/local/libexec/macguard-clamshell.sh'"))
         XCTAssertTrue(fullScript.contains("MACGUARD_CLOSED_DISPLAY=OK"))
         XCTAssertTrue(fullScript.contains("MACGUARD_CLOSED_DISPLAY=NEEDS_AC"))
 
@@ -986,6 +995,9 @@ final class MacGuardCoreTests: XCTestCase {
     func testBuildUninstallDaemonScriptCleansHeartbeatAndAppSymlinkSafely() throws {
         let script = GuardService.buildUninstallDaemonScript()
         XCTAssertTrue(script.contains("/usr/bin/pmset -a disablesleep 0"))
+        XCTAssertTrue(script.contains(GuardService.installedHelperPath))
+        XCTAssertTrue(script.contains(GuardService.installedClamshellScriptPath))
+        XCTAssertTrue(script.contains(NativeProcessInspector.defaultStatePath))
         XCTAssertTrue(script.contains(GuardService.installedWebhookPath))
         XCTAssertTrue(script.contains(GuardService.installedHeartbeatPath))
         XCTAssertTrue(script.contains("if [ -L '/usr/local/bin/macguard' ]; then"))
@@ -1133,7 +1145,7 @@ final class MacGuardCoreTests: XCTestCase {
     func testBuildSetClosedDisplayModeScriptsPassSyntaxAndVerifyGuards() throws {
         let enableScript = GuardService.buildSetClosedDisplayModeScript(
             enabled: true,
-            scriptSourcePath: "/Applications/MacGuard.app/Contents/Resources/macguard-clamshell.sh",
+            helperSourcePath: "/Applications/MacGuard.app/Contents/MacOS/macguard-cli",
             plistSourcePath: "/Applications/MacGuard.app/Contents/Resources/io.github.macguard.clamshell.plist",
             targetLogPath: GuardService.defaultLogPath
         )
@@ -1141,17 +1153,21 @@ final class MacGuardCoreTests: XCTestCase {
         XCTAssertTrue(enableScript.contains("umask 022"))
         XCTAssertTrue(enableScript.contains("chmod a+rX "))
         XCTAssertTrue(enableScript.contains("umask 077"))
+        XCTAssertTrue(enableScript.contains("install -m 755 -o root -g wheel '/Applications/MacGuard.app/Contents/MacOS/macguard-cli' \"$tmp_helper\""))
+        XCTAssertTrue(enableScript.contains("mv -f \"$tmp_helper\" '/usr/local/libexec/macguard-helper'"))
+        XCTAssertTrue(enableScript.contains("rm -f '/usr/local/libexec/macguard-clamshell.sh'"))
         XCTAssertTrue(enableScript.contains("/usr/bin/pmset -a disablesleep 1"))
         XCTAssertTrue(enableScript.contains("system/io.github.macguard.clamshell"))
 
         let disableScript = GuardService.buildSetClosedDisplayModeScript(
             enabled: false,
-            scriptSourcePath: nil,
+            helperSourcePath: nil,
             plistSourcePath: nil,
             targetLogPath: GuardService.defaultLogPath
         )
         XCTAssertTrue(disableScript.contains("/usr/bin/pmset -a disablesleep 0"))
         XCTAssertTrue(disableScript.contains("launchctl bootout"))
+        XCTAssertTrue(disableScript.contains("'/usr/local/libexec/macguard-clamshell.sh'"))
 
         for (label, script) in [("enable", enableScript), ("disable", disableScript)] {
             let syntaxCheck = Process()
@@ -1165,77 +1181,5 @@ final class MacGuardCoreTests: XCTestCase {
             syntaxCheck.waitUntilExit()
             XCTAssertEqual(syntaxCheck.terminationStatus, 0, "clamshell \(label) script failed bash -n")
         }
-    }
-
-    func testClamshellGuardScriptSafetyEvaluatorScenarios() throws {
-        let scriptURL = try XCTUnwrap(
-            Bundle.module.url(forResource: "macguard-clamshell", withExtension: "sh", subdirectory: "Resources")
-                ?? Bundle.module.url(forResource: "macguard-clamshell", withExtension: "sh"),
-            "Missing bundled macguard-clamshell.sh"
-        )
-
-        func runEval(batt: String, therm: String) throws -> String {
-            let process = Process()
-            process.executableURL = URL(fileURLWithPath: "/bin/bash")
-            process.arguments = [scriptURL.path, "--test-eval"]
-            var env = ProcessInfo.processInfo.environment
-            env["MACGUARD_CLAMSHELL_MOCK_BATT"] = batt
-            env["MACGUARD_CLAMSHELL_MOCK_THERM"] = therm
-            process.environment = env
-            let outPipe = Pipe()
-            process.standardOutput = outPipe
-            try process.run()
-            process.waitUntilExit()
-            XCTAssertEqual(process.terminationStatus, 0)
-            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
-            return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-        }
-
-        let normalTherm = "Note: No thermal warning level has been recorded\n"
-
-        // 1. Newly plugged in at 7% charging -> MUST remain SAFE (do not disarm while actively charging).
-        XCTAssertEqual(
-            try runEval(
-                batt: "Now drawing from 'AC Power'\n -InternalBattery-0\t7%; charging; 10:00 remaining present: true\n",
-                therm: normalTherm
-            ),
-            "SAFE"
-        )
-
-        // 2. Plugged in at 100% charged -> SAFE.
-        XCTAssertEqual(
-            try runEval(
-                batt: "Now drawing from 'AC Power'\n -InternalBattery-0\t100%; charged; 0:00 remaining present: true\n",
-                therm: normalTherm
-            ),
-            "SAFE"
-        )
-
-        // 3. Unplugged from AC power (even at 95%) -> DISARM:unplugged immediately.
-        XCTAssertEqual(
-            try runEval(
-                batt: "Now drawing from 'Battery Power'\n -InternalBattery-0\t95%; discharging; 8:10 remaining present: true\n",
-                therm: normalTherm
-            ),
-            "DISARM:unplugged"
-        )
-
-        // 4. Plugged into weak charger and discharging at <= 15% -> DISARM:low_battery.
-        XCTAssertEqual(
-            try runEval(
-                batt: "Now drawing from 'AC Power'\n -InternalBattery-0\t12%; discharging; 0:25 remaining present: true\n",
-                therm: normalTherm
-            ),
-            "DISARM:low_battery"
-        )
-
-        // 5. Severe thermal throttling (CPU_Speed_Limit <= 50) -> DISARM:overheated.
-        XCTAssertEqual(
-            try runEval(
-                batt: "Now drawing from 'AC Power'\n -InternalBattery-0\t88%; charged; 0:00 remaining present: true\n",
-                therm: "CPU_Scheduler_Limit = 100\nCPU_Available_CPUs = 10\nCPU_Speed_Limit = 45\n"
-            ),
-            "DISARM:overheated"
-        )
     }
 }

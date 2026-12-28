@@ -9,12 +9,14 @@ public final class GuardService: @unchecked Sendable {
 
     public static let daemonLabel = "io.github.macguard.watchdog"
     public static let installedScriptPath = "/usr/local/libexec/macguard-watchdog.sh"
+    public static let installedHelperPath = "/usr/local/libexec/macguard-helper"
     public static let installedConfigPath = "/usr/local/etc/macguard-watchdog.conf"
     public static let installedWebhookPath = "/usr/local/etc/macguard-watchdog.webhook"
     public static let installedPlistPath = "/Library/LaunchDaemons/io.github.macguard.watchdog.plist"
     public static let defaultLogPath = "/var/log/macguard-watchdog.log"
 
     public static let clamshellDaemonLabel = "io.github.macguard.clamshell"
+    /// Legacy pre-v1.2 polling shell script path (removed automatically on upgrade/enable/uninstall).
     public static let installedClamshellScriptPath = "/usr/local/libexec/macguard-clamshell.sh"
     public static let installedClamshellPlistPath = "/Library/LaunchDaemons/io.github.macguard.clamshell.plist"
 
@@ -73,9 +75,10 @@ public final class GuardService: @unchecked Sendable {
     private static let scriptResourceName = "macguard-watchdog.sh"
     private static let configResourceName = "macguard-watchdog.conf"
     private static let plistResourceName = "io.github.macguard.watchdog.plist"
-    private static let clamshellScriptResourceName = "macguard-clamshell.sh"
     private static let clamshellPlistResourceName = "io.github.macguard.clamshell.plist"
     private static let resourceBundleName = "MacGuard_MacGuardCore.bundle"
+    private static let bundledCLIExecutableName = "macguard-cli"
+    private static let staticHostCacheTTL: TimeInterval = 300.0
 
     private static let swapUsedRegex = try? NSRegularExpression(
         pattern: #"used\s*=\s*([0-9]+(?:\.[0-9]+)?[BKMGTbkmgt]?)"#,
@@ -92,11 +95,9 @@ public final class GuardService: @unchecked Sendable {
         let stderr: String
     }
 
-    private struct TopProcessSample {
-        let pid: Int
-        let memoryMB: Int
-        let compressedMB: Int
-        let state: String
+    private struct CachedValue<T> {
+        let value: T
+        let fetchedAt: Date
     }
 
     private final class DataBox: @unchecked Sendable {
@@ -113,34 +114,106 @@ public final class GuardService: @unchecked Sendable {
     private var stuckTracker: [Int: RunawayTrackEntry] = [:]
     private let memoryLeakDetector = MemoryLeakDetector()
 
+    private let hostCacheLock = NSLock()
+    private var cachedHostPower: CachedValue<HostPowerStatus>?
+    private var cachedSpotlightVolumes: CachedValue<[SpotlightVolume]>?
+    private var cachedAPFSSnapshotCount: CachedValue<Int>?
+    private var cachedArtifactAudit: CachedValue<HostArtifactAudit>?
+
     public init() {}
+
+    /// Clears all TTL-cached static Host checks and artifact SHA-256 audits.
+    /// Automatically called after every privileged host mutation.
+    public func invalidateHostCaches() {
+        self.hostCacheLock.lock()
+        self.cachedHostPower = nil
+        self.cachedSpotlightVolumes = nil
+        self.cachedAPFSSnapshotCount = nil
+        self.cachedArtifactAudit = nil
+        self.hostCacheLock.unlock()
+    }
+
+    /// Locates the bundled headless `macguard-cli` executable inside `MacGuard.app/Contents/MacOS/macguard-cli`
+    /// (checking `Bundle.main.executableURL`'s directory first, then `Bundle.main.bundleURL/Contents/MacOS/macguard-cli`).
+    public static func locateBundledCLI() -> URL? {
+        let fileManager = FileManager.default
+        var candidates: [URL] = []
+        if let execDir = Bundle.main.executableURL?.deletingLastPathComponent() {
+            candidates.append(execDir.appendingPathComponent(Self.bundledCLIExecutableName))
+        }
+        candidates.append(
+            Bundle.main.bundleURL
+                .appendingPathComponent("Contents", isDirectory: true)
+                .appendingPathComponent("MacOS", isDirectory: true)
+                .appendingPathComponent(Self.bundledCLIExecutableName)
+        )
+
+        var seen = Set<String>()
+        for candidate in candidates {
+            let path = candidate.standardizedFileURL.path
+            guard seen.insert(path).inserted else { continue }
+            var st = stat()
+            if Darwin.lstat(path, &st) == 0,
+               (st.st_mode & S_IFMT) == S_IFREG,
+               fileManager.isExecutableFile(atPath: path)
+            {
+                return URL(fileURLWithPath: path)
+            }
+        }
+        return nil
+    }
 
     // MARK: - Read-Only Inspection
 
-    public func collectSnapshot(includeSpotlightAndLogs: Bool = true) -> GuardStatusSnapshot {
+    public func collectSnapshot(
+        includeSpotlightAndLogs: Bool = true,
+        includeRecentLogs: Bool? = nil,
+        includeHostPower: Bool? = nil,
+        includeArtifactAudit: Bool = true,
+        forceFresh: Bool = false,
+        processSamples: [MemoryProcessSample]? = nil
+    ) -> GuardStatusSnapshot {
+        let now = Date()
         let fileManager = FileManager.default
         let daemonInstalled = fileManager.fileExists(atPath: Self.installedScriptPath)
             && fileManager.fileExists(atPath: Self.installedPlistPath)
-        let daemonLoaded = self.isDaemonLoaded()
-        let artifactAudit = self.auditHostArtifacts()
-        let daemonNeedsUpdate = daemonInstalled && (artifactAudit.watchdogNeedsSync || self.isInstalledDaemonOutdated())
+        // Deduplicate `launchctl print` calls: query each system LaunchDaemon label ONCE per snapshot.
+        let watchdogLoaded = self.isSystemServiceLoaded(label: Self.daemonLabel)
+        let clamshellLoaded = self.isSystemServiceLoaded(label: Self.clamshellDaemonLabel)
+
+        let artifactAudit = self.resolveArtifactAudit(
+            includeAudit: includeArtifactAudit,
+            watchdogLoaded: watchdogLoaded,
+            clamshellLoaded: clamshellLoaded,
+            forceFresh: forceFresh,
+            now: now
+        )
+        let daemonNeedsUpdate = daemonInstalled && (artifactAudit.watchdogNeedsSync || artifactAudit.helperNeedsSync)
         let legacyDaemonDetected = fileManager.fileExists(atPath: Self.legacyPlistPath)
             || fileManager.fileExists(atPath: Self.legacyScriptPath)
         let config = self.readConfig()
         let daemons = self.readDaemonMetrics(config: config)
-        let runawayProcesses = self.readRunawayProcesses(config: config)
-        let spotlightVolumes = includeSpotlightAndLogs ? self.readSpotlightVolumes() : []
+        let runawayProcesses = self.readRunawayProcesses(config: config, processSamples: processSamples)
+        let spotlightVolumes = includeSpotlightAndLogs
+            ? self.resolveSpotlightVolumes(forceFresh: forceFresh, now: now)
+            : []
         let logPath = GuardConfig.sanitizedLogFilePath(config.logFile)
-        let recentLogs = includeSpotlightAndLogs ? self.readRecentLogs(logPath: logPath, limit: 15) : []
-        let hostPower = includeSpotlightAndLogs ? self.readHostPowerStatus() : .unknown
+        let shouldReadLogs = includeRecentLogs ?? includeSpotlightAndLogs
+        let recentLogs = shouldReadLogs ? self.readRecentLogs(logPath: logPath, limit: 15) : []
+        let shouldIncludeHostPower = includeHostPower ?? includeSpotlightAndLogs
+        let hostPower = shouldIncludeHostPower
+            ? self.resolveHostPowerStatus(clamshellLoaded: clamshellLoaded, forceFresh: forceFresh, now: now)
+            : .unknown
         let webhookConfiguredOnHost = fileManager.fileExists(atPath: Self.installedWebhookPath)
         let heartbeatConfiguredOnHost = self.isHeartbeatConfiguredOnHost()
-        let apfsSnapshotCount = includeSpotlightAndLogs ? self.readAPFSLocalSnapshotCount() : 0
+        let apfsSnapshotCount = includeSpotlightAndLogs
+            ? self.resolveAPFSLocalSnapshotCount(forceFresh: forceFresh, now: now)
+            : 0
 
         return GuardStatusSnapshot(
-            timestamp: Date(),
+            timestamp: now,
             daemonInstalled: daemonInstalled,
-            daemonLoaded: daemonLoaded,
+            daemonLoaded: watchdogLoaded,
             daemonNeedsUpdate: daemonNeedsUpdate,
             legacyDaemonDetected: legacyDaemonDetected,
             daemons: daemons,
@@ -312,9 +385,25 @@ public final class GuardService: @unchecked Sendable {
         return lines
     }
 
+    /// Builds atomic installation lines for `/usr/local/libexec/macguard-helper` (`0755 root:wheel`)
+    /// staged via `mktemp` + `install` + `mv -f`, refusing symlinks on source and destination.
+    /// Root LaunchDaemons NEVER execute `/Applications/MacGuard.app/...` directly.
+    internal static func buildInstallHelperLines(helperSourcePath: String) -> [String] {
+        let quotedSrc = Self.shellQuote(helperSourcePath)
+        let quotedDst = Self.shellQuote(Self.installedHelperPath)
+        return [
+            "if [ ! -f \(quotedSrc) ] || [ -L \(quotedSrc) ]; then echo \"Invalid helper binary source\" >&2; exit 1; fi",
+            "if [ -L \(quotedDst) ]; then echo \"Refusing symlink target: \(Self.installedHelperPath)\" >&2; exit 1; fi",
+            "tmp_helper=\"$(mktemp /usr/local/libexec/.macguard-helper.XXXXXX)\"",
+            "install -m 755 -o root -g wheel \(quotedSrc) \"$tmp_helper\" || { rm -f \"$tmp_helper\"; exit 1; }",
+            "mv -f \"$tmp_helper\" \(quotedDst) || { rm -f \"$tmp_helper\"; exit 1; }"
+        ]
+    }
+
     internal static func buildInstallDaemonScriptLines(
         scriptSourcePath: String,
         plistSourcePath: String,
+        helperSourcePath: String? = nil,
         defaultConfigContent: String,
         overwriteExistingConfig: Bool,
         targetLogPath: String,
@@ -349,6 +438,12 @@ public final class GuardService: @unchecked Sendable {
             "for p in \(quotedScriptDst) \(quotedConfDst) \(quotedPlistDst) \(quotedLogPath); do if [ -L \"$p\" ]; then echo \"Refusing symlink target: $p\" >&2; exit 1; fi; done",
             "install -m 755 -o root -g wheel \(Self.shellQuote(scriptSourcePath)) \(quotedScriptDst)"
         ])
+
+        // Install root-owned `/usr/local/libexec/macguard-helper` BEFORE `--now` so
+        // `macguard-watchdog.sh` immediately uses `<5ms` `libproc` instead of 1.06s `top`.
+        if let helperSourcePath, !helperSourcePath.isEmpty {
+            lines.append(contentsOf: Self.buildInstallHelperLines(helperSourcePath: helperSourcePath))
+        }
 
         let writeConfigSnippet = """
         tmp_conf="$(mktemp /usr/local/etc/.macguard-watchdog.XXXXXX)"
@@ -390,6 +485,7 @@ public final class GuardService: @unchecked Sendable {
     internal static func buildInstallDaemonScript(
         scriptSourcePath: String,
         plistSourcePath: String,
+        helperSourcePath: String? = nil,
         defaultConfigContent: String,
         overwriteExistingConfig: Bool,
         targetLogPath: String,
@@ -400,6 +496,7 @@ public final class GuardService: @unchecked Sendable {
         lines.append(contentsOf: Self.buildInstallDaemonScriptLines(
             scriptSourcePath: scriptSourcePath,
             plistSourcePath: plistSourcePath,
+            helperSourcePath: helperSourcePath,
             defaultConfigContent: defaultConfigContent,
             overwriteExistingConfig: overwriteExistingConfig,
             targetLogPath: targetLogPath,
@@ -455,6 +552,7 @@ public final class GuardService: @unchecked Sendable {
         try await self.runOffMain {
             let scriptURL = try self.requireBundledResource(filename: Self.scriptResourceName)
             let plistURL = try self.requireBundledResource(filename: Self.plistResourceName)
+            let helperURL = Self.locateBundledCLI()
 
             let defaultConfigContent: String
             if let config {
@@ -469,13 +567,16 @@ public final class GuardService: @unchecked Sendable {
             let script = Self.buildInstallDaemonScript(
                 scriptSourcePath: scriptURL.path,
                 plistSourcePath: plistURL.path,
+                helperSourcePath: helperURL?.path,
                 defaultConfigContent: defaultConfigContent,
                 overwriteExistingConfig: (config != nil),
                 targetLogPath: targetLogPath,
                 runNow: runNow,
                 language: config?.language ?? "en"
             )
-            return try self.runPrivilegedShellScript(script)
+            let output = try self.runPrivilegedShellScript(script)
+            self.invalidateHostCaches()
+            return output
         }
     }
 
@@ -492,13 +593,14 @@ public final class GuardService: @unchecked Sendable {
             "/bin/launchctl disable \(Self.shellQuote(serviceTarget)) 2>/dev/null || true",
             "/bin/launchctl bootout \(Self.shellQuote(legacyServiceTarget)) 2>/dev/null || true",
             "/bin/launchctl disable \(Self.shellQuote(legacyServiceTarget)) 2>/dev/null || true",
-            "rm -f \(Self.shellQuote(Self.installedClamshellPlistPath)) \(Self.shellQuote(Self.installedClamshellScriptPath)) /var/log/macguard-clamshell.stdout.log /var/log/macguard-clamshell.stderr.log",
+            "rm -f \(Self.shellQuote(Self.installedClamshellPlistPath)) \(Self.shellQuote(Self.installedClamshellScriptPath)) \(Self.shellQuote(Self.installedHelperPath)) /var/log/macguard-clamshell.stdout.log /var/log/macguard-clamshell.stderr.log",
             "rm -f \(Self.shellQuote(Self.installedPlistPath))",
             "rm -f \(Self.shellQuote(Self.installedScriptPath))",
             "rm -f \(Self.shellQuote(Self.installedConfigPath))",
             "rm -f \(Self.shellQuote(Self.installedWebhookPath))",
             "rm -f \(Self.shellQuote(Self.installedHeartbeatPath))",
             "rm -f \(Self.shellQuote(Self.legacyPlistPath)) \(Self.shellQuote(Self.legacyScriptPath)) \(Self.shellQuote(Self.legacyConfigPath)) \(Self.shellQuote(Self.legacyWebhookPath))",
+            "rm -f \(Self.shellQuote(NativeProcessInspector.defaultStatePath))",
             "if [ -L '/usr/local/bin/macguard' ]; then mg_cli_target=\"$(/usr/bin/readlink '/usr/local/bin/macguard' 2>/dev/null || true)\"; case \"$mg_cli_target\" in /Applications/MacGuard.app/*) rm -f '/usr/local/bin/macguard' ;; esac; fi",
             "rm -rf /var/run/macguard-watchdog /var/run/mac-daemon-watchdog /var/tmp/mac-daemon-watchdog"
         ]
@@ -509,23 +611,33 @@ public final class GuardService: @unchecked Sendable {
         try await self.runOffMain {
             let script = Self.buildUninstallDaemonScript()
             let output = try self.runPrivilegedShellScript(script)
+            self.invalidateHostCaches()
             return output
         }
     }
 
-    /// Atomically resyncs installed watchdog/clamshell scripts and plists from bundled resources
-    /// and/or repairs POSIX directory/file permissions without touching `.webhook`, `.heartbeat`, or `.conf`.
+    /// Atomically resyncs installed watchdog/clamshell scripts, plists, and `/usr/local/libexec/macguard-helper`
+    /// from bundled resources and/or repairs POSIX directory/file permissions without touching `.webhook`,
+    /// `.heartbeat`, or `.conf`.
     public func resyncInstalledDaemons(
         syncWatchdog: Bool,
         syncClamshell: Bool,
+        syncHelper: Bool = false,
         repairPermissionsOnly: Bool = false,
         logPath: String? = nil
     ) async throws -> String {
         try await self.runOffMain {
             let wdScriptPath = syncWatchdog ? try self.requireBundledResource(filename: Self.scriptResourceName).path : nil
             let wdPlistPath = syncWatchdog ? try self.requireBundledResource(filename: Self.plistResourceName).path : nil
-            let csScriptPath = syncClamshell ? try self.requireBundledResource(filename: Self.clamshellScriptResourceName).path : nil
             let csPlistPath = syncClamshell ? try self.requireBundledResource(filename: Self.clamshellPlistResourceName).path : nil
+            let helperPath: String?
+            if syncHelper || syncClamshell {
+                helperPath = try self.requireBundledCLI().path
+            } else if syncWatchdog {
+                helperPath = Self.locateBundledCLI()?.path
+            } else {
+                helperPath = nil
+            }
             let targetLogPath = GuardConfig.sanitizedLogFilePath(logPath ?? Self.defaultLogPath)
 
             let script = Self.buildResyncInstalledDaemonsScript(
@@ -533,19 +645,24 @@ public final class GuardService: @unchecked Sendable {
                 watchdogScriptSourcePath: wdScriptPath,
                 watchdogPlistSourcePath: wdPlistPath,
                 syncClamshell: syncClamshell,
-                clamshellScriptSourcePath: csScriptPath,
                 clamshellPlistSourcePath: csPlistPath,
+                syncHelper: syncHelper || syncClamshell || (syncWatchdog && helperPath != nil),
+                helperSourcePath: helperPath,
                 targetLogPath: targetLogPath,
                 repairPermissionsOnly: repairPermissionsOnly
             )
-            return try self.runPrivilegedShellScript(script)
+            let output = try self.runPrivilegedShellScript(script)
+            self.invalidateHostCaches()
+            return output
         }
     }
 
     public func saveConfig(_ config: GuardConfig) async throws -> String {
         try await self.runOffMain {
             let script = Self.buildSaveConfigScript(serializedConfig: config.serialize() + "\n")
-            return try self.runPrivilegedShellScript(script)
+            let output = try self.runPrivilegedShellScript(script)
+            self.invalidateHostCaches()
+            return output
         }
     }
 
@@ -613,7 +730,9 @@ public final class GuardService: @unchecked Sendable {
             let validPath = try Self.validateVolumePath(path)
             let flag = enabled ? "on" : "off"
             let command = "/usr/bin/mdutil -i \(flag) -- \(Self.shellQuote(validPath))"
-            return try self.runPrivilegedShellScript(command)
+            let output = try self.runPrivilegedShellScript(command)
+            self.invalidateHostCaches()
+            return output
         }
     }
 
@@ -621,7 +740,9 @@ public final class GuardService: @unchecked Sendable {
         try await self.runOffMain {
             let validPath = try Self.validateVolumePath(path)
             let command = "/usr/bin/mdutil -E -- \(Self.shellQuote(validPath))"
-            return try self.runPrivilegedShellScript(command)
+            let output = try self.runPrivilegedShellScript(command)
+            self.invalidateHostCaches()
+            return output
         }
     }
 
@@ -629,7 +750,9 @@ public final class GuardService: @unchecked Sendable {
         try await self.runOffMain {
             let value = enabled ? "1" : "0"
             let command = "/usr/bin/pmset -a autorestart \(value)"
-            return try self.runPrivilegedShellScript(command)
+            let output = try self.runPrivilegedShellScript(command)
+            self.invalidateHostCaches()
+            return output
         }
     }
 
@@ -651,7 +774,9 @@ public final class GuardService: @unchecked Sendable {
                 hardenTTYs: hardenTTYs,
                 hardenTCPKeepAlive: hardenTCPKeepAlive
             )
-            return try self.runPrivilegedShellScript(script)
+            let output = try self.runPrivilegedShellScript(script)
+            self.invalidateHostCaches()
+            return output
         }
     }
 
@@ -673,18 +798,20 @@ public final class GuardService: @unchecked Sendable {
     public func setAutoOSUpdateRestart(enabled: Bool) async throws -> String {
         try await self.runOffMain {
             let script = Self.buildSetAutoOSUpdateRestartScript(enabled: enabled)
-            return try self.runPrivilegedShellScript(script)
+            let output = try self.runPrivilegedShellScript(script)
+            self.invalidateHostCaches()
+            return output
         }
     }
 
     internal static func buildEnableClosedDisplayScriptLines(
-        scriptSourcePath: String,
+        helperSourcePath: String,
         plistSourcePath: String,
         targetLogPath: String
     ) -> [String] {
         let serviceTarget = "system/\(Self.clamshellDaemonLabel)"
-        let quotedScriptDst = Self.shellQuote(Self.installedClamshellScriptPath)
         let quotedPlistDst = Self.shellQuote(Self.installedClamshellPlistPath)
+        let quotedLegacyScriptDst = Self.shellQuote(Self.installedClamshellScriptPath)
         let quotedLogPath = Self.shellQuote(targetLogPath)
         let logDirPath = URL(fileURLWithPath: targetLogPath).deletingLastPathComponent().path
 
@@ -696,9 +823,11 @@ public final class GuardService: @unchecked Sendable {
             symlinkGuardDirectories: ["/usr/local/libexec", "/usr/local/etc"],
             repairDirectories: ["/usr/local", "/usr/local/libexec", "/usr/local/etc", logDirPath]
         ))
-        lines.append("for p in \(quotedScriptDst) \(quotedPlistDst) \(quotedLogPath); do if [ -L \"$p\" ]; then echo \"Refusing symlink target: $p\" >&2; exit 1; fi; done")
-        lines.append("install -m 755 -o root -g wheel \(Self.shellQuote(scriptSourcePath)) \(quotedScriptDst)")
+        lines.append("for p in \(quotedPlistDst) \(quotedLogPath); do if [ -L \"$p\" ]; then echo \"Refusing symlink target: $p\" >&2; exit 1; fi; done")
+        lines.append(contentsOf: Self.buildInstallHelperLines(helperSourcePath: helperSourcePath))
         lines.append("install -m 644 -o root -g wheel \(Self.shellQuote(plistSourcePath)) \(quotedPlistDst)")
+        // Clean up obsolete pre-v1.2 polling bash script if upgrading from v1.1.x.
+        lines.append("rm -f \(quotedLegacyScriptDst)")
         lines.append("touch \(quotedLogPath) && chown root:wheel \(quotedLogPath) && chmod 644 \(quotedLogPath)")
         lines.append("/usr/bin/pmset -a disablesleep 1")
         lines.append("if ! /usr/sbin/ioreg -r -c IOPMrootDomain -d 1 2>/dev/null | /usr/bin/grep -qi '\"SleepDisabled\"[[:space:]]*=[[:space:]]*Yes'; then echo 'Failed to verify SleepDisabled=Yes' >&2; exit 1; fi")
@@ -709,12 +838,12 @@ public final class GuardService: @unchecked Sendable {
 
     internal static func buildSetClosedDisplayModeScript(
         enabled: Bool,
-        scriptSourcePath: String?,
+        helperSourcePath: String?,
         plistSourcePath: String?,
         targetLogPath: String
     ) -> String {
         let serviceTarget = "system/\(Self.clamshellDaemonLabel)"
-        let quotedScriptDst = Self.shellQuote(Self.installedClamshellScriptPath)
+        let quotedLegacyScriptDst = Self.shellQuote(Self.installedClamshellScriptPath)
         let quotedPlistDst = Self.shellQuote(Self.installedClamshellPlistPath)
 
         if !enabled {
@@ -723,7 +852,7 @@ public final class GuardService: @unchecked Sendable {
                 "/usr/bin/pmset -a disablesleep 0",
                 "/bin/launchctl bootout \(Self.shellQuote(serviceTarget)) 2>/dev/null || true",
                 "/bin/launchctl disable \(Self.shellQuote(serviceTarget)) 2>/dev/null || true",
-                "rm -f \(quotedPlistDst) \(quotedScriptDst) /var/log/macguard-clamshell.stdout.log /var/log/macguard-clamshell.stderr.log",
+                "rm -f \(quotedPlistDst) \(quotedLegacyScriptDst) /var/log/macguard-clamshell.stdout.log /var/log/macguard-clamshell.stderr.log",
                 "if /usr/sbin/ioreg -r -c IOPMrootDomain -d 1 2>/dev/null | /usr/bin/grep -qi '\"SleepDisabled\"[[:space:]]*=[[:space:]]*Yes'; then echo 'Failed to restore normal sleep (disablesleep 0)' >&2; exit 1; fi"
             ].joined(separator: "\n")
         }
@@ -732,9 +861,9 @@ public final class GuardService: @unchecked Sendable {
             "set -e",
             "if ! /usr/bin/pmset -g batt 2>/dev/null | /usr/bin/head -n 1 | /usr/bin/grep -q \"'AC Power'\"; then echo 'AC power is required to enable Closed-Display Mode' >&2; exit 1; fi"
         ]
-        if let scriptSourcePath, let plistSourcePath {
+        if let helperSourcePath, let plistSourcePath {
             lines.append(contentsOf: Self.buildEnableClosedDisplayScriptLines(
-                scriptSourcePath: scriptSourcePath,
+                helperSourcePath: helperSourcePath,
                 plistSourcePath: plistSourcePath,
                 targetLogPath: targetLogPath
             ))
@@ -743,27 +872,29 @@ public final class GuardService: @unchecked Sendable {
     }
 
     /// Enables or disables Closed-Display Mode (`pmset -a disablesleep 1/0`) paired with the
-    /// on-demand `io.github.macguard.clamshell` root safety guard that automatically restores
-    /// normal sleep within 15s on AC unplug, critical battery drain, or severe thermal throttling.
+    /// event-driven `io.github.macguard.clamshell` root safety guard (`/usr/local/libexec/macguard-helper clamshell-guard`)
+    /// that automatically restores normal sleep in `<10ms` on AC unplug, critical battery drain, or severe thermal throttling.
     public func setClosedDisplayMode(enabled: Bool, logPath: String? = nil) async throws -> String {
         try await self.runOffMain {
             let targetLogPath = GuardConfig.sanitizedLogFilePath(logPath ?? Self.defaultLogPath)
-            let scriptSourcePath: String?
+            let helperSourcePath: String?
             let plistSourcePath: String?
             if enabled {
-                scriptSourcePath = try self.requireBundledResource(filename: Self.clamshellScriptResourceName).path
+                helperSourcePath = try self.requireBundledCLI().path
                 plistSourcePath = try self.requireBundledResource(filename: Self.clamshellPlistResourceName).path
             } else {
-                scriptSourcePath = nil
+                helperSourcePath = nil
                 plistSourcePath = nil
             }
             let script = Self.buildSetClosedDisplayModeScript(
                 enabled: enabled,
-                scriptSourcePath: scriptSourcePath,
+                helperSourcePath: helperSourcePath,
                 plistSourcePath: plistSourcePath,
                 targetLogPath: targetLogPath
             )
-            return try self.runPrivilegedShellScript(script)
+            let output = try self.runPrivilegedShellScript(script)
+            self.invalidateHostCaches()
+            return output
         }
     }
 
@@ -802,17 +933,18 @@ public final class GuardService: @unchecked Sendable {
         installDaemon: Bool,
         scriptSourcePath: String?,
         plistSourcePath: String?,
+        helperSourcePath: String? = nil,
         defaultConfigContent: String?,
         overwriteExistingConfig: Bool,
         targetLogPath: String,
         language: String,
         disableAutoUpdate: Bool,
         enableClosedDisplay: Bool = false,
-        clamshellScriptSourcePath: String? = nil,
         clamshellPlistSourcePath: String? = nil,
         resyncInstalledDaemons: Bool = false,
         resyncWatchdog: Bool = false,
         resyncClamshell: Bool = false,
+        resyncHelper: Bool = false,
         repairPermissionsOnly: Bool = false
     ) -> String {
         var lines: [String] = ["set -e"]
@@ -835,6 +967,7 @@ public final class GuardService: @unchecked Sendable {
             lines.append(contentsOf: Self.buildInstallDaemonScriptLines(
                 scriptSourcePath: scriptSourcePath,
                 plistSourcePath: plistSourcePath,
+                helperSourcePath: helperSourcePath,
                 defaultConfigContent: defaultConfigContent,
                 overwriteExistingConfig: overwriteExistingConfig,
                 targetLogPath: targetLogPath,
@@ -846,14 +979,17 @@ public final class GuardService: @unchecked Sendable {
         if resyncInstalledDaemons {
             let effectiveSyncWatchdog = resyncWatchdog && !installDaemon
             let effectiveSyncClamshell = resyncClamshell && !enableClosedDisplay
-            if effectiveSyncWatchdog || effectiveSyncClamshell || repairPermissionsOnly {
+            let helperAlreadyInstalled = installDaemon && (helperSourcePath?.isEmpty == false)
+            let effectiveSyncHelper = (resyncHelper || effectiveSyncClamshell) && !helperAlreadyInstalled && !enableClosedDisplay
+            if effectiveSyncWatchdog || effectiveSyncClamshell || effectiveSyncHelper || repairPermissionsOnly {
                 lines.append(contentsOf: Self.buildResyncInstalledDaemonsScriptLines(
                     syncWatchdog: effectiveSyncWatchdog,
                     watchdogScriptSourcePath: effectiveSyncWatchdog ? scriptSourcePath : nil,
                     watchdogPlistSourcePath: effectiveSyncWatchdog ? plistSourcePath : nil,
                     syncClamshell: effectiveSyncClamshell,
-                    clamshellScriptSourcePath: effectiveSyncClamshell ? clamshellScriptSourcePath : nil,
                     clamshellPlistSourcePath: effectiveSyncClamshell ? clamshellPlistSourcePath : nil,
+                    syncHelper: effectiveSyncHelper,
+                    helperSourcePath: (effectiveSyncHelper || effectiveSyncWatchdog) ? helperSourcePath : nil,
                     targetLogPath: targetLogPath,
                     repairPermissionsOnly: repairPermissionsOnly
                 ))
@@ -879,11 +1015,11 @@ public final class GuardService: @unchecked Sendable {
         }
 
         if enableClosedDisplay,
-           let clamshellScriptSourcePath,
+           let helperSourcePath,
            let clamshellPlistSourcePath
         {
             let enableLines = Self.buildEnableClosedDisplayScriptLines(
-                scriptSourcePath: clamshellScriptSourcePath,
+                helperSourcePath: helperSourcePath,
                 plistSourcePath: clamshellPlistSourcePath,
                 targetLogPath: targetLogPath
             ).joined(separator: "\n")
@@ -901,7 +1037,7 @@ public final class GuardService: @unchecked Sendable {
     }
 
     /// Executes all pending privileged 24/7 host readiness fixes (AC power policy & hardening,
-    /// watchdog install/update, daemon script/POSIX sync, disabling automatic macOS update reboots,
+    /// watchdog install/update, daemon script/helper/POSIX sync, disabling automatic macOS update reboots,
     /// and Closed-Display Mode on plugged-in MacBooks) in a single admin authorization prompt.
     public func applyAllHost24x7Readiness(
         applyACPower: Bool,
@@ -917,6 +1053,7 @@ public final class GuardService: @unchecked Sendable {
         resyncInstalledDaemons: Bool = false,
         resyncWatchdog: Bool = false,
         resyncClamshell: Bool = false,
+        resyncHelper: Bool = false,
         repairPermissionsOnly: Bool = false
     ) async throws -> Host24x7ApplyResult {
         guard applyACPower || installDaemon || disableAutoUpdate || enableClosedDisplay || resyncInstalledDaemons else {
@@ -934,8 +1071,8 @@ public final class GuardService: @unchecked Sendable {
             var scriptSourcePath: String?
             var plistSourcePath: String?
             var defaultConfigContent: String?
-            var clamshellScriptSourcePath: String?
             var clamshellPlistSourcePath: String?
+            var helperSourcePath: String?
 
             let needWatchdogResources = installDaemon || (resyncInstalledDaemons && resyncWatchdog)
             if needWatchdogResources {
@@ -954,8 +1091,13 @@ public final class GuardService: @unchecked Sendable {
 
             let needClamshellResources = enableClosedDisplay || (resyncInstalledDaemons && resyncClamshell)
             if needClamshellResources {
-                clamshellScriptSourcePath = try self.requireBundledResource(filename: Self.clamshellScriptResourceName).path
                 clamshellPlistSourcePath = try self.requireBundledResource(filename: Self.clamshellPlistResourceName).path
+            }
+
+            if enableClosedDisplay || (resyncInstalledDaemons && (resyncHelper || resyncClamshell)) {
+                helperSourcePath = try self.requireBundledCLI().path
+            } else if needWatchdogResources {
+                helperSourcePath = Self.locateBundledCLI()?.path
             }
 
             let targetLogPath = GuardConfig.sanitizedLogFilePath(config?.logFile ?? Self.defaultLogPath)
@@ -969,20 +1111,22 @@ public final class GuardService: @unchecked Sendable {
                 installDaemon: installDaemon,
                 scriptSourcePath: scriptSourcePath,
                 plistSourcePath: plistSourcePath,
+                helperSourcePath: helperSourcePath,
                 defaultConfigContent: defaultConfigContent,
                 overwriteExistingConfig: (config != nil),
                 targetLogPath: targetLogPath,
                 language: config?.language ?? "en",
                 disableAutoUpdate: disableAutoUpdate,
                 enableClosedDisplay: enableClosedDisplay,
-                clamshellScriptSourcePath: clamshellScriptSourcePath,
                 clamshellPlistSourcePath: clamshellPlistSourcePath,
                 resyncInstalledDaemons: resyncInstalledDaemons,
                 resyncWatchdog: resyncWatchdog,
                 resyncClamshell: resyncClamshell,
+                resyncHelper: resyncHelper,
                 repairPermissionsOnly: repairPermissionsOnly
             )
             let output = try self.runPrivilegedShellScript(script)
+            self.invalidateHostCaches()
             let outputLines = output
                 .split(whereSeparator: \.isNewline)
                 .map { $0.trimmingCharacters(in: .whitespaces) }
@@ -1009,7 +1153,9 @@ public final class GuardService: @unchecked Sendable {
         try await self.runOffMain {
             let safeBytes = max(1_000_000_000, min(reclaimBytes, 500_000_000_000))
             let command = "/usr/bin/tmutil thinlocalsnapshots / \(safeBytes) 4"
-            return try self.runPrivilegedShellScript(command)
+            let output = try self.runPrivilegedShellScript(command)
+            self.invalidateHostCaches()
+            return output
         }
     }
 
@@ -1070,7 +1216,9 @@ public final class GuardService: @unchecked Sendable {
                     "set -e",
                     "rm -f \(quotedWebhookDst)"
                 ]
-                return try self.runPrivilegedShellScript(lines.joined(separator: "\n"))
+                let output = try self.runPrivilegedShellScript(lines.joined(separator: "\n"))
+                self.invalidateHostCaches()
+                return output
             }
 
             let validURL = try WebhookNotifier.validateURL(settings.url)
@@ -1103,7 +1251,9 @@ public final class GuardService: @unchecked Sendable {
             }
 
             let script = Self.buildSaveWebhookScript(stagingFilePath: stagingFile.path)
-            return try self.runPrivilegedShellScript(script)
+            let output = try self.runPrivilegedShellScript(script)
+            self.invalidateHostCaches()
+            return output
         }
     }
 
@@ -1444,7 +1594,114 @@ public final class GuardService: @unchecked Sendable {
 
     // MARK: - Private Helpers
 
-    private func readHostPowerStatus() -> HostPowerStatus {
+    private func resolveArtifactAudit(
+        includeAudit: Bool,
+        watchdogLoaded: Bool,
+        clamshellLoaded: Bool,
+        forceFresh: Bool,
+        now: Date
+    ) -> HostArtifactAudit {
+        self.hostCacheLock.lock()
+        let cached = self.cachedArtifactAudit
+        self.hostCacheLock.unlock()
+
+        if !includeAudit {
+            return cached?.value ?? .notInstalled
+        }
+
+        if !forceFresh,
+           let cached,
+           now.timeIntervalSince(cached.fetchedAt) < Self.staticHostCacheTTL
+        {
+            return cached.value
+        }
+
+        let fresh = self.auditHostArtifacts(
+            watchdogLoaded: watchdogLoaded,
+            clamshellLoaded: clamshellLoaded
+        )
+        self.hostCacheLock.lock()
+        self.cachedArtifactAudit = CachedValue(value: fresh, fetchedAt: now)
+        self.hostCacheLock.unlock()
+        return fresh
+    }
+
+    private func resolveSpotlightVolumes(forceFresh: Bool, now: Date) -> [SpotlightVolume] {
+        if !forceFresh {
+            self.hostCacheLock.lock()
+            let cached = self.cachedSpotlightVolumes
+            self.hostCacheLock.unlock()
+            if let cached, now.timeIntervalSince(cached.fetchedAt) < Self.staticHostCacheTTL {
+                return cached.value
+            }
+        }
+
+        let fresh = self.readSpotlightVolumes()
+        self.hostCacheLock.lock()
+        self.cachedSpotlightVolumes = CachedValue(value: fresh, fetchedAt: now)
+        self.hostCacheLock.unlock()
+        return fresh
+    }
+
+    private func resolveAPFSLocalSnapshotCount(forceFresh: Bool, now: Date) -> Int {
+        if !forceFresh {
+            self.hostCacheLock.lock()
+            let cached = self.cachedAPFSSnapshotCount
+            self.hostCacheLock.unlock()
+            if let cached, now.timeIntervalSince(cached.fetchedAt) < Self.staticHostCacheTTL {
+                return cached.value
+            }
+        }
+
+        let fresh = self.readAPFSLocalSnapshotCount()
+        self.hostCacheLock.lock()
+        self.cachedAPFSSnapshotCount = CachedValue(value: fresh, fetchedAt: now)
+        self.hostCacheLock.unlock()
+        return fresh
+    }
+
+    private func resolveHostPowerStatus(
+        clamshellLoaded: Bool,
+        forceFresh: Bool,
+        now: Date
+    ) -> HostPowerStatus {
+        if !forceFresh {
+            self.hostCacheLock.lock()
+            let cached = self.cachedHostPower
+            self.hostCacheLock.unlock()
+            if let cached, now.timeIntervalSince(cached.fetchedAt) < Self.staticHostCacheTTL {
+                // Keep live IOKit `SleepDisabled` (<0.1ms) and `clamshellLoaded` fresh even on TTL hit.
+                let liveSleepDisabled = NativeProcessInspector.readSleepDisabledViaIOKit()
+                    ?? cached.value.closedDisplaySleepDisabled
+                if liveSleepDisabled == cached.value.closedDisplaySleepDisabled
+                    && clamshellLoaded == cached.value.closedDisplayGuardLoaded
+                {
+                    return cached.value
+                }
+                return HostPowerStatus(
+                    autoRestartOnPowerLoss: cached.value.autoRestartOnPowerLoss,
+                    acSleepMinutes: cached.value.acSleepMinutes,
+                    acDiskSleepMinutes: cached.value.acDiskSleepMinutes,
+                    acWakeOnNetwork: cached.value.acWakeOnNetwork,
+                    acPowerNap: cached.value.acPowerNap,
+                    fileVaultEnabled: cached.value.fileVaultEnabled,
+                    autoOSUpdateRestart: cached.value.autoOSUpdateRestart,
+                    closedDisplaySleepDisabled: liveSleepDisabled,
+                    closedDisplayGuardLoaded: clamshellLoaded,
+                    acHardening: cached.value.acHardening,
+                    remoteAccess: cached.value.remoteAccess
+                )
+            }
+        }
+
+        let fresh = self.readHostPowerStatus(clamshellLoaded: clamshellLoaded)
+        self.hostCacheLock.lock()
+        self.cachedHostPower = CachedValue(value: fresh, fetchedAt: now)
+        self.hostCacheLock.unlock()
+        return fresh
+    }
+
+    private func readHostPowerStatus(clamshellLoaded: Bool) -> HostPowerStatus {
         let pmsetResult = self.runCommand(
             executable: "/usr/bin/pmset",
             arguments: ["-g", "custom"],
@@ -1455,28 +1712,32 @@ public final class GuardService: @unchecked Sendable {
             arguments: ["status"],
             timeout: 4.0
         )
-        let swUpdateResult = self.runCommand(
-            executable: "/usr/bin/defaults",
-            arguments: ["read", "/Library/Preferences/com.apple.SoftwareUpdate", "AutomaticallyInstallMacOSUpdates"],
-            timeout: 4.0
-        )
-        let ioregResult = self.runCommand(
-            executable: "/usr/sbin/ioreg",
-            arguments: ["-r", "-c", "IOPMrootDomain", "-d", "1"],
-            timeout: 4.0
-        )
         let pmsetOut = pmsetResult.exitCode == 0 ? pmsetResult.stdout : ""
         let fvOut = fvResult.exitCode == 0 ? fvResult.stdout : nil
-        let swOut = swUpdateResult.exitCode == 0 ? swUpdateResult.stdout : nil
-        let ioregOut = ioregResult.exitCode == 0 ? ioregResult.stdout : nil
-        let clamshellGuardLoaded = self.isClamshellGuardLoaded()
+        // Zero-subprocess native readers replacing `/usr/bin/defaults read` and `/usr/sbin/ioreg`.
+        let autoUpdateNative = NativeProcessInspector.readAutoOSUpdateRestartNative()
+        let sleepDisabledNative = NativeProcessInspector.readSleepDisabledViaIOKit() ?? false
         let remoteAccess = self.readRemoteAccessStatus()
-        return Self.parseHostPower(
+
+        let parsed = Self.parseHostPower(
             pmsetOutput: pmsetOut,
             fileVaultOutput: fvOut,
-            autoOSUpdateOutput: swOut,
-            sleepDisabledOutput: ioregOut,
-            closedDisplayGuardLoaded: clamshellGuardLoaded,
+            autoOSUpdateOutput: nil,
+            sleepDisabledOutput: nil,
+            closedDisplayGuardLoaded: clamshellLoaded,
+            remoteAccess: remoteAccess
+        )
+        return HostPowerStatus(
+            autoRestartOnPowerLoss: parsed.autoRestartOnPowerLoss,
+            acSleepMinutes: parsed.acSleepMinutes,
+            acDiskSleepMinutes: parsed.acDiskSleepMinutes,
+            acWakeOnNetwork: parsed.acWakeOnNetwork,
+            acPowerNap: parsed.acPowerNap,
+            fileVaultEnabled: parsed.fileVaultEnabled,
+            autoOSUpdateRestart: autoUpdateNative,
+            closedDisplaySleepDisabled: sleepDisabledNative,
+            closedDisplayGuardLoaded: clamshellLoaded,
+            acHardening: parsed.acHardening,
             remoteAccess: remoteAccess
         )
     }
@@ -1516,35 +1777,24 @@ public final class GuardService: @unchecked Sendable {
         return 0
     }
 
-    private func readRunawayProcesses(config: GuardConfig = .defaults) -> [RunawayProcess] {
-        let result = self.runCommand(
-            executable: "/bin/ps",
-            arguments: ["-A", "-o", "pid=,uid=,%cpu=,rss=,state=,comm="],
-            environment: ["LC_ALL": "C"],
-            timeout: 5.0
-        )
-        guard result.exitCode == 0, !result.stdout.isEmpty else {
+    private func readRunawayProcesses(
+        config: GuardConfig = .defaults,
+        processSamples: [MemoryProcessSample]? = nil
+    ) -> [RunawayProcess] {
+        let memorySamples = processSamples ?? MemoryPressureMonitor.readProcessSamples()
+        guard !memorySamples.isEmpty else {
             return []
         }
 
         let selfPID = Int(getpid())
         let now = Date()
         var cpuStuckRows: [RunawaySample] = []
-        var memorySamples: [MemoryProcessSample] = []
+        cpuStuckRows.reserveCapacity(memorySamples.count)
 
-        for rawLine in result.stdout.split(whereSeparator: \.isNewline) {
-            guard let sample = MemoryPressureMonitor.parsePSMemoryLine(
-                String(rawLine),
-                physFootprintReader: MemoryPressureMonitor.readPhysFootprintMB(pid:)
-            ) else {
-                continue
-            }
+        for sample in memorySamples {
             guard sample.pid > 1, sample.pid != selfPID else {
                 continue
             }
-
-            memorySamples.append(sample)
-
             if !Self.excludedRunawayProcessNames.contains(sample.name) {
                 cpuStuckRows.append(RunawaySample(
                     pid: sample.pid,
@@ -1724,157 +1974,48 @@ public final class GuardService: @unchecked Sendable {
         return Array(detected.prefix(5))
     }
 
-    private func isDaemonLoaded() -> Bool {
+    private func isSystemServiceLoaded(label: String) -> Bool {
         let result = self.runCommand(
             executable: "/bin/launchctl",
-            arguments: ["print", "system/\(Self.daemonLabel)"],
-            timeout: 5.0
-        )
-        return result.exitCode == 0
-    }
-
-    private func isClamshellGuardLoaded() -> Bool {
-        let result = self.runCommand(
-            executable: "/bin/launchctl",
-            arguments: ["print", "system/\(Self.clamshellDaemonLabel)"],
+            arguments: ["print", "system/\(label)"],
             timeout: 4.0
         )
         return result.exitCode == 0
     }
 
-    private func isInstalledDaemonOutdated() -> Bool {
-        guard let bundledScriptURL = self.locateBundledResource(filename: Self.scriptResourceName),
-              let bundledPlistURL = self.locateBundledResource(filename: Self.plistResourceName)
-        else {
-            return false
-        }
-        guard let bundledScript = try? Data(contentsOf: bundledScriptURL),
-              let installedScript = try? Data(contentsOf: URL(fileURLWithPath: Self.installedScriptPath)),
-              let bundledPlist = try? Data(contentsOf: bundledPlistURL),
-              let installedPlist = try? Data(contentsOf: URL(fileURLWithPath: Self.installedPlistPath))
-        else {
-            return true
-        }
-        return bundledScript != installedScript || bundledPlist != installedPlist
-    }
-
     private func readDaemonMetrics(config: GuardConfig) -> [DaemonMetric] {
-        let targets: [(name: String, thresholdMB: Int)] = [
-            ("fseventsd", config.fseventsdMaxMB),
-            ("mds", config.mdsMaxMB),
-            ("mds_stores", config.mdsStoresMaxMB)
-        ]
-
-        var pidsByName: [String: [Int]] = [:]
-        var allTargetPIDs = Set<Int>()
-
-        for target in targets {
-            let pids = self.lookupPIDs(processName: target.name)
-            pidsByName[target.name] = pids
-            allTargetPIDs.formUnion(pids)
-        }
-
-        let topSamples = allTargetPIDs.isEmpty ? [:] : self.sampleProcessesWithSingleTop(targetPIDs: allTargetPIDs)
-
-        return targets.map { target in
-            let pids = pidsByName[target.name] ?? []
-            guard !pids.isEmpty else {
-                return DaemonMetric(
-                    name: target.name,
-                    pid: nil,
-                    memoryMB: 0,
-                    compressedMB: 0,
-                    state: "stopped",
-                    thresholdMB: target.thresholdMB
+        // Fast path (0 subprocesses): read fresh `/var/run/macguard-watchdog/state.json`
+        // written atomically by root `macguard-helper sample-daemons` within the last 360s.
+        if let fresh = NativeProcessInspector.readFreshDaemonState(
+            path: NativeProcessInspector.defaultStatePath,
+            maxAgeSeconds: NativeProcessInspector.defaultMaxStateAgeSeconds
+        ) {
+            let thresholdByName: [String: Int] = [
+                "fseventsd": config.fseventsdMaxMB,
+                "mds": config.mdsMaxMB,
+                "mds_stores": config.mdsStoresMaxMB
+            ]
+            return fresh.map { metric in
+                DaemonMetric(
+                    name: metric.name,
+                    pid: metric.pid,
+                    memoryMB: metric.memoryMB,
+                    compressedMB: metric.compressedMB,
+                    state: metric.state,
+                    thresholdMB: thresholdByName[metric.name] ?? metric.thresholdMB
                 )
             }
-
-            let matchingSamples = pids.compactMap { topSamples[$0] }
-            guard let best = matchingSamples.min(by: Self.isHigherPrioritySample) else {
-                return DaemonMetric(
-                    name: target.name,
-                    pid: pids.first,
-                    memoryMB: 0,
-                    compressedMB: 0,
-                    state: "unknown",
-                    thresholdMB: target.thresholdMB
-                )
-            }
-
-            return DaemonMetric(
-                name: target.name,
-                pid: best.pid,
-                memoryMB: best.memoryMB,
-                compressedMB: best.compressedMB,
-                state: best.state,
-                thresholdMB: target.thresholdMB
-            )
         }
+
+        // Fallback (~25ms single targeted `/bin/ps`, zero `/usr/bin/top -l 1` or `pgrep` spawns).
+        return NativeProcessInspector.sampleDaemonsViaSinglePS(config: config)
     }
 
-    private func lookupPIDs(processName: String) -> [Int] {
-        let result = self.runCommand(
-            executable: "/usr/bin/pgrep",
-            arguments: ["-x", processName],
-            timeout: 5.0
-        )
-        guard result.exitCode == 0 else { return [] }
-        return result.stdout
-            .split(whereSeparator: \.isNewline)
-            .compactMap { Int($0.trimmingCharacters(in: .whitespaces)) }
-    }
-
-    private func sampleProcessesWithSingleTop(targetPIDs: Set<Int>) -> [Int: TopProcessSample] {
-        let result = self.runCommand(
-            executable: "/usr/bin/top",
-            arguments: ["-l", "1", "-stats", "pid,mem,cmprs,state"],
-            timeout: 8.0
-        )
-        guard !result.stdout.isEmpty else { return [:] }
-
-        var samples: [Int: TopProcessSample] = [:]
-        var inProcessTable = false
-
-        for line in result.stdout.split(whereSeparator: \.isNewline) {
-            let tokens = line.split(whereSeparator: \.isWhitespace)
-            guard tokens.count >= 4 else { continue }
-
-            if !inProcessTable {
-                if tokens[0] == "PID" && tokens[1] == "MEM" {
-                    inProcessTable = true
-                }
-                continue
-            }
-
-            let pidText = String(tokens[0]).trimmingCharacters(in: CharacterSet(charactersIn: "*-+"))
-            guard let pid = Int(pidText), targetPIDs.contains(pid) else {
-                continue
-            }
-
-            let memoryMB = ByteFormatting.parseMemoryStringToMB(String(tokens[1]))
-            let compressedMB = ByteFormatting.parseMemoryStringToMB(String(tokens[2]))
-            let state = String(tokens[3])
-            samples[pid] = TopProcessSample(
-                pid: pid,
-                memoryMB: memoryMB,
-                compressedMB: compressedMB,
-                state: state
-            )
+    private func requireBundledCLI() throws -> URL {
+        guard let url = Self.locateBundledCLI() else {
+            throw GuardActionError.missingResource(Self.bundledCLIExecutableName)
         }
-
-        return samples
-    }
-
-    private static func isHigherPrioritySample(_ lhs: TopProcessSample, _ rhs: TopProcessSample) -> Bool {
-        let lhsStuck = lhs.state.lowercased() == "stuck"
-        let rhsStuck = rhs.state.lowercased() == "stuck"
-        if lhsStuck != rhsStuck {
-            return lhsStuck
-        }
-        if lhs.memoryMB != rhs.memoryMB {
-            return lhs.memoryMB > rhs.memoryMB
-        }
-        return lhs.pid < rhs.pid
+        return url
     }
 
     private func requireBundledResource(filename: String) throws -> URL {

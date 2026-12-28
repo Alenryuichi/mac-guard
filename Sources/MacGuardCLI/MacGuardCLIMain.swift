@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import MacGuardCore
 
@@ -7,6 +8,15 @@ struct MacGuardCLI {
         let rawArguments = Array(CommandLine.arguments.dropFirst())
         let environment = ProcessInfo.processInfo.environment
 
+        // Internal root-only LaunchDaemon / helper subcommands (kept out of public read-only `--help`/`schema`).
+        if let first = rawArguments.first {
+            if first == "clamshell-guard" {
+                Self.executeClamshellGuard(arguments: Array(rawArguments.dropFirst()))
+            } else if first == "sample-daemons" {
+                Self.executeSampleDaemons(arguments: Array(rawArguments.dropFirst()))
+            }
+        }
+
         switch HostDiagnostics.parseCLIArguments(rawArguments, environment: environment) {
         case .success(let command):
             Self.execute(command)
@@ -15,6 +25,57 @@ struct MacGuardCLI {
             Self.emitParseError(error, jsonMode: jsonMode)
             exit(CLIExitCode.usageError.rawValue)
         }
+    }
+
+    private static func executeClamshellGuard(arguments: [String]) -> Never {
+        // Enforce root check immediately so non-root callers always get Exit 4.
+        guard geteuid() == 0 else {
+            exit(ClamshellEventGuard.runEventDrivenDaemon())
+        }
+        if let unexpected = arguments.first {
+            Self.writeStderr("Unexpected argument for clamshell-guard: \(HostDiagnostics.sanitizeUntrustedString(unexpected, maxLength: 64))\n")
+            exit(CLIExitCode.usageError.rawValue)
+        }
+        exit(ClamshellEventGuard.runEventDrivenDaemon())
+    }
+
+    private static func executeSampleDaemons(arguments: [String]) -> Never {
+        // Enforce root check immediately so non-root callers always get Exit 4.
+        guard geteuid() == 0 else {
+            exit(ClamshellEventGuard.runSampleDaemonsCommand(writeStatePath: nil))
+        }
+
+        var writeStatePath: String?
+        var idx = 0
+        while idx < arguments.count {
+            let arg = arguments[idx]
+            if arg == "--write-state" {
+                guard idx + 1 < arguments.count else {
+                    Self.writeStderr("Missing path after --write-state\n")
+                    exit(CLIExitCode.usageError.rawValue)
+                }
+                let path = arguments[idx + 1]
+                guard !path.isEmpty, !path.hasPrefix("-") else {
+                    Self.writeStderr("Invalid path after --write-state\n")
+                    exit(CLIExitCode.usageError.rawValue)
+                }
+                writeStatePath = path
+                idx += 2
+            } else if arg.hasPrefix("--write-state=") {
+                let path = String(arg.dropFirst("--write-state=".count))
+                guard !path.isEmpty else {
+                    Self.writeStderr("Missing path after --write-state=\n")
+                    exit(CLIExitCode.usageError.rawValue)
+                }
+                writeStatePath = path
+                idx += 1
+            } else {
+                Self.writeStderr("Unknown option for sample-daemons: \(HostDiagnostics.sanitizeUntrustedString(arg, maxLength: 64))\n")
+                exit(CLIExitCode.usageError.rawValue)
+            }
+        }
+
+        exit(ClamshellEventGuard.runSampleDaemonsCommand(writeStatePath: writeStatePath))
     }
 
     private static func execute(_ command: CLICommand) {

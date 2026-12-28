@@ -7,6 +7,85 @@ import IOKit.ps
 /// and battery telemetry exclusively through native Mach/BSD/IOKit/Foundation APIs
 /// with zero subprocess overhead.
 public final class SystemMetricsCollector: @unchecked Sendable {
+    /// Controls which telemetry channels are actively sampled on a given tick.
+    /// Channels disabled in `SampleOptions` reuse the collector's last-sampled cached
+    /// values so fast menu-bar ticks avoid CacheDelete XPC and IOKit churn.
+    public struct SampleOptions: Equatable, Sendable {
+        public var includeCPU: Bool
+        public var includeMemory: Bool
+        public var includeNetwork: Bool
+        public var includeDisk: Bool
+        public var includePurgeableDisk: Bool
+        public var includeBattery: Bool
+        public var includeBatteryTemperature: Bool
+        public var includeThermal: Bool
+
+        public init(
+            includeCPU: Bool = true,
+            includeMemory: Bool = true,
+            includeNetwork: Bool = true,
+            includeDisk: Bool = true,
+            includePurgeableDisk: Bool = true,
+            includeBattery: Bool = true,
+            includeBatteryTemperature: Bool = true,
+            includeThermal: Bool = true
+        ) {
+            self.includeCPU = includeCPU
+            self.includeMemory = includeMemory
+            self.includeNetwork = includeNetwork
+            self.includeDisk = includeDisk
+            self.includePurgeableDisk = includePurgeableDisk
+            self.includeBattery = includeBattery
+            self.includeBatteryTemperature = includeBatteryTemperature
+            self.includeThermal = includeThermal
+        }
+
+        /// Full telemetry sample including APFS purgeable disk accounting and battery temperature.
+        public static let full = SampleOptions(
+            includeCPU: true,
+            includeMemory: true,
+            includeNetwork: true,
+            includeDisk: true,
+            includePurgeableDisk: true,
+            includeBattery: true,
+            includeBatteryTemperature: true,
+            includeThermal: true
+        )
+
+        /// Ultra-fast menu-bar tick: samples ONLY enabled Mach/sysctl/getifaddrs counters
+        /// plus cached slow values — zero CacheDelete XPC, zero IOKit battery dictionary,
+        /// zero `mountedVolumeURLs`.
+        public static func menuBarFast(
+            showCPU: Bool,
+            showMemory: Bool,
+            showNetwork: Bool
+        ) -> SampleOptions {
+            SampleOptions(
+                includeCPU: showCPU,
+                includeMemory: showMemory,
+                includeNetwork: showNetwork,
+                includeDisk: false,
+                includePurgeableDisk: false,
+                includeBattery: false,
+                includeBatteryTemperature: false,
+                includeThermal: true
+            )
+        }
+
+        /// Lightweight background refresh for slow-changing disk (`statfs(2)`) and battery
+        /// (`IOPSCopyPowerSourcesInfo`) telemetry without triggering CacheDelete XPC.
+        public static let slowBackground = SampleOptions(
+            includeCPU: false,
+            includeMemory: false,
+            includeNetwork: false,
+            includeDisk: true,
+            includePurgeableDisk: false,
+            includeBattery: true,
+            includeBatteryTemperature: false,
+            includeThermal: true
+        )
+    }
+
     private struct CPUTicks {
         let user: UInt32
         let system: UInt32
@@ -39,45 +118,105 @@ public final class SystemMetricsCollector: @unchecked Sendable {
     ]
 
     private let lock = NSLock()
+    private let cachedBootEpoch: TimeInterval?
+
     private var previousCPUTicks: CPUTicks?
     private var previousInterfaces: [String: InterfaceCounters]?
     private var previousNetworkTimestampNanos: UInt64?
     private var fullChargeSinceDate: Date?
 
-    public init() {}
+    private var cachedCPU: (total: Double, user: Double, system: Double) = (0, 0, 0)
+    private var cachedMemory: (usedGB: Double, totalGB: Double)
+    private var cachedSwap: (usedMB: Int, totalMB: Int) = (0, 0)
+    private var cachedNetwork: (downloadBytesPerSec: Double, uploadBytesPerSec: Double) = (0, 0)
+    private var cachedVolumes: [DiskSpaceMetrics] = []
+    private var cachedRootDisk: DiskSpaceMetrics = .zero
+    private var cachedImportantFreeGBByPath: [String: Double] = [:]
+    private var cachedVolumeNamesByPath: [String: String] = [:]
+    private var cachedBattery: BatteryMetrics = .none
+    private var cachedBatteryTemperatureC: Double?
+    private var cachedBatteryService: io_service_t = 0
+    private var cachedThermalState: ThermalPressure = .nominal
+
+    public init() {
+        self.cachedBootEpoch = Self.readBootEpoch()
+        let totalGB = Double(ProcessInfo.processInfo.physicalMemory) / (1024.0 * 1024.0 * 1024.0)
+        self.cachedMemory = (usedGB: 0, totalGB: totalGB)
+    }
+
+    deinit {
+        if self.cachedBatteryService != 0 {
+            IOObjectRelease(self.cachedBatteryService)
+            self.cachedBatteryService = 0
+        }
+    }
 
     public func sample() -> SystemMetrics {
+        self.sample(options: .full)
+    }
+
+    public func sample(options: SampleOptions) -> SystemMetrics {
         self.lock.lock()
         defer { self.lock.unlock() }
 
-        let hostPort = mach_host_self()
-        defer { mach_port_deallocate(mach_task_self_, hostPort) }
+        let needsHostPort = options.includeCPU || options.includeMemory
+        let hostPort: mach_port_t = needsHostPort ? mach_host_self() : 0
+        defer {
+            if needsHostPort && hostPort != 0 {
+                mach_port_deallocate(mach_task_self_, hostPort)
+            }
+        }
 
-        let cpu = self.sampleCPU(hostPort: hostPort)
-        let memory = self.sampleMemory(hostPort: hostPort)
-        let swap = self.sampleSwap()
-        let network = self.sampleNetwork()
-        let volumes = self.sampleLocalVolumes()
-        let rootDisk = volumes.first(where: { $0.isSystemVolume }) ?? .zero
-        let battery = self.sampleBattery()
+        if options.includeCPU {
+            self.cachedCPU = self.sampleCPU(hostPort: hostPort)
+        }
+        if options.includeMemory {
+            self.cachedMemory = self.sampleMemory(hostPort: hostPort)
+            self.cachedSwap = self.sampleSwap()
+        }
+        if options.includeNetwork {
+            self.cachedNetwork = self.sampleNetwork()
+        }
+        if options.includeDisk || options.includePurgeableDisk {
+            let volumes = self.sampleLocalVolumes(includePurgeableDisk: options.includePurgeableDisk)
+            self.cachedVolumes = volumes
+            self.cachedRootDisk = volumes.first(where: { $0.isSystemVolume }) ?? .zero
+        }
+        if options.includeBattery {
+            self.cachedBattery = self.sampleBattery(includeTemperature: options.includeBatteryTemperature)
+        } else if options.includeBatteryTemperature && self.cachedBattery.hasBattery {
+            let temperatureC = self.readBatteryTemperatureC()
+            self.cachedBatteryTemperatureC = temperatureC
+            self.cachedBattery = BatteryMetrics(
+                hasBattery: self.cachedBattery.hasBattery,
+                chargePercent: self.cachedBattery.chargePercent,
+                isPluggedIn: self.cachedBattery.isPluggedIn,
+                isCharging: self.cachedBattery.isCharging,
+                temperatureC: temperatureC,
+                fullChargeDurationSeconds: self.cachedBattery.fullChargeDurationSeconds
+            )
+        }
+        if options.includeThermal {
+            self.cachedThermalState = self.sampleThermalState()
+        }
+
         let uptimeSeconds = self.sampleUptimeSeconds()
-        let thermalState = self.sampleThermalState()
 
         return SystemMetrics(
-            cpuPercent: cpu.total,
-            cpuUserPercent: cpu.user,
-            cpuSystemPercent: cpu.system,
-            memoryUsedGB: memory.usedGB,
-            memoryTotalGB: memory.totalGB,
-            swapUsedMB: swap.usedMB,
-            swapTotalMB: swap.totalMB,
-            uploadBytesPerSec: network.uploadBytesPerSec,
-            downloadBytesPerSec: network.downloadBytesPerSec,
-            rootDisk: rootDisk,
-            volumes: volumes,
-            battery: battery,
+            cpuPercent: self.cachedCPU.total,
+            cpuUserPercent: self.cachedCPU.user,
+            cpuSystemPercent: self.cachedCPU.system,
+            memoryUsedGB: self.cachedMemory.usedGB,
+            memoryTotalGB: self.cachedMemory.totalGB,
+            swapUsedMB: self.cachedSwap.usedMB,
+            swapTotalMB: self.cachedSwap.totalMB,
+            uploadBytesPerSec: self.cachedNetwork.uploadBytesPerSec,
+            downloadBytesPerSec: self.cachedNetwork.downloadBytesPerSec,
+            rootDisk: self.cachedRootDisk,
+            volumes: self.cachedVolumes,
+            battery: self.cachedBattery,
             uptimeSeconds: uptimeSeconds,
-            thermalState: thermalState
+            thermalState: self.cachedThermalState
         )
     }
 
@@ -271,59 +410,60 @@ public final class SystemMetricsCollector: @unchecked Sendable {
         return (downloadBytesPerSec: downloadRate, uploadBytesPerSec: uploadRate)
     }
 
-    // MARK: - Local Volumes Disk Space (Foundation Volume Resource Values)
+    // MARK: - Local Volumes Disk Space (POSIX statfs(2) / getfsstat + Opt-In Purgeable Query)
 
-    private func sampleLocalVolumes() -> [DiskSpaceMetrics] {
+    private func sampleLocalVolumes(includePurgeableDisk: Bool) -> [DiskSpaceMetrics] {
         var result: [DiskSpaceMetrics] = []
         var seenPaths = Set<String>()
 
-        let rootURL = URL(fileURLWithPath: "/")
-        let rootMetric = self.sampleDiskVolume(url: rootURL, mountPath: "/", isSystemVolume: true)
+        let rootMetric = self.sampleRootVolumeViaStatFS(includePurgeableDisk: includePurgeableDisk)
         result.append(rootMetric)
         seenPaths.insert("/")
 
-        let mountKeys: [URLResourceKey] = [
-            .volumeNameKey,
-            .volumeIsLocalKey,
-            .volumeIsReadOnlyKey,
-            .volumeAvailableCapacityKey,
-            .volumeAvailableCapacityForImportantUsageKey,
-            .volumeTotalCapacityKey
-        ]
-        let mountedURLs = FileManager.default.mountedVolumeURLs(
-            includingResourceValuesForKeys: mountKeys,
-            options: [.skipHiddenVolumes]
-        ) ?? []
-
         var externalVolumes: [DiskSpaceMetrics] = []
-        for url in mountedURLs {
-            let standardizedPath = url.standardizedFileURL.path
-            let resolvedPath = url.resolvingSymlinksInPath().path
-            if standardizedPath == "/" || resolvedPath == "/" {
+        let mounts = Self.listMountedStatFS()
+
+        let localFlag = UInt32(bitPattern: MNT_LOCAL)
+        let readOnlyFlag = UInt32(bitPattern: MNT_RDONLY)
+        let dontBrowseFlag = UInt32(bitPattern: MNT_DONTBROWSE)
+
+        for entry in mounts {
+            let flags = entry.f_flags
+            guard (flags & localFlag) != 0,
+                  (flags & readOnlyFlag) == 0,
+                  (flags & dontBrowseFlag) == 0
+            else {
                 continue
             }
-            guard standardizedPath.hasPrefix("/Volumes/"),
+
+            let rawPath = Self.extractMountPath(from: entry.f_mntonname)
+            guard !rawPath.isEmpty, rawPath != "/" else { continue }
+
+            let url = URL(fileURLWithPath: rawPath)
+            let standardizedPath = url.standardizedFileURL.path
+            guard standardizedPath != "/",
+                  standardizedPath.hasPrefix("/Volumes/"),
                   !url.lastPathComponent.hasPrefix("."),
                   seenPaths.insert(standardizedPath).inserted
             else {
                 continue
             }
-            guard let values = try? url.resourceValues(forKeys: Set(mountKeys)),
-                  values.volumeIsLocal == true,
-                  values.volumeIsReadOnly != true
-            else {
-                continue
-            }
-            let metric = self.sampleDiskVolume(
+
+            let metric = self.buildDiskMetric(
+                from: entry,
                 url: url,
                 mountPath: standardizedPath,
                 isSystemVolume: false,
-                preloadedValues: values
+                includePurgeableDisk: includePurgeableDisk
             )
             if metric.totalGB > 0 {
                 externalVolumes.append(metric)
             }
         }
+
+        // Prune caches for volumes that are no longer mounted so 24×7 runs never grow unbounded.
+        self.cachedImportantFreeGBByPath = self.cachedImportantFreeGBByPath.filter { seenPaths.contains($0.key) }
+        self.cachedVolumeNamesByPath = self.cachedVolumeNamesByPath.filter { seenPaths.contains($0.key) }
 
         externalVolumes.sort {
             $0.name.localizedStandardCompare($1.name) == .orderedAscending
@@ -332,54 +472,58 @@ public final class SystemMetricsCollector: @unchecked Sendable {
         return result
     }
 
-    private func sampleDiskVolume(
+    private func sampleRootVolumeViaStatFS(includePurgeableDisk: Bool) -> DiskSpaceMetrics {
+        var st = statfs()
+        guard statfs("/", &st) == 0 else {
+            return DiskSpaceMetrics(mountPath: "/", freeGB: 0, totalGB: 0, isSystemVolume: true)
+        }
+        return self.buildDiskMetric(
+            from: st,
+            url: URL(fileURLWithPath: "/"),
+            mountPath: "/",
+            isSystemVolume: true,
+            includePurgeableDisk: includePurgeableDisk
+        )
+    }
+
+    private func buildDiskMetric(
+        from st: statfs,
         url: URL,
         mountPath: String,
         isSystemVolume: Bool,
-        preloadedValues: URLResourceValues? = nil
+        includePurgeableDisk: Bool
     ) -> DiskSpaceMetrics {
-        let keys: Set<URLResourceKey> = [
-            .volumeNameKey,
-            .volumeAvailableCapacityForImportantUsageKey,
-            .volumeAvailableCapacityKey,
-            .volumeTotalCapacityKey
-        ]
+        let volumeName = self.resolveVolumeName(url: url, mountPath: mountPath, isSystemVolume: isSystemVolume)
 
-        guard let values = preloadedValues ?? (try? url.resourceValues(forKeys: keys)) else {
-            return DiskSpaceMetrics(mountPath: mountPath, freeGB: 0, totalGB: 0, isSystemVolume: isSystemVolume)
-        }
-
-        let volumeName: String
-        if let rawName = values.volumeName, !rawName.isEmpty {
-            volumeName = rawName
-        } else {
-            volumeName = isSystemVolume ? "Macintosh HD" : url.lastPathComponent
-        }
-
-        // Decimal GB (1_000_000_000 bytes). Prefer volumeAvailableCapacityKey (real non-purgeable
-        // space, matching `df -k` used by the background watchdog) so UI and daemon redlines align.
+        // Decimal GB (1_000_000_000 bytes) via POSIX statfs(2): f_bavail * f_bsize matches
+        // `df -k` real non-purgeable available space in < 0.02ms with zero CacheDelete XPC.
         let bytesPerDecimalGB = 1_000_000_000.0
-        let totalBytes = values.volumeTotalCapacity.map(Int64.init) ?? 0
-        let standardBytes = values.volumeAvailableCapacity.map(Int64.init)
-        let importantBytes = values.volumeAvailableCapacityForImportantUsage
+        let blockSize = Double(st.f_bsize)
+        let totalBytes = Double(st.f_blocks) * blockSize
+        let availableBytes = Double(st.f_bavail) * blockSize
 
-        let availableBytes: Int64
-        if let standard = standardBytes, standard >= 0 {
-            availableBytes = standard
-        } else if let important = importantBytes, important >= 0 {
-            availableBytes = important
-        } else {
-            availableBytes = 0
-        }
-
-        let totalGB = max(0, Double(totalBytes) / bytesPerDecimalGB)
-        let rawFreeGB = max(0, Double(availableBytes) / bytesPerDecimalGB)
+        let totalGB = max(0, totalBytes / bytesPerDecimalGB)
+        let rawFreeGB = max(0, availableBytes / bytesPerDecimalGB)
         let freeGB = totalGB > 0 ? min(totalGB, rawFreeGB) : rawFreeGB
 
         let importantFreeGB: Double?
-        if let important = importantBytes, important >= 0 {
-            let rawImportant = Double(important) / bytesPerDecimalGB
-            importantFreeGB = totalGB > 0 ? min(totalGB, rawImportant) : rawImportant
+        if includePurgeableDisk {
+            // Query .volumeAvailableCapacityForImportantUsageKey ONCE per volume only when
+            // explicitly requested (never via mountedVolumeURLs prefetching).
+            if let importantBytes = (try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]))?
+                .volumeAvailableCapacityForImportantUsage,
+               importantBytes >= 0
+            {
+                let rawImportant = Double(importantBytes) / bytesPerDecimalGB
+                let clamped = totalGB > 0 ? min(totalGB, rawImportant) : rawImportant
+                self.cachedImportantFreeGBByPath[mountPath] = clamped
+                importantFreeGB = clamped
+            } else {
+                self.cachedImportantFreeGBByPath.removeValue(forKey: mountPath)
+                importantFreeGB = nil
+            }
+        } else if let cachedImportant = self.cachedImportantFreeGBByPath[mountPath] {
+            importantFreeGB = totalGB > 0 ? min(totalGB, cachedImportant) : cachedImportant
         } else {
             importantFreeGB = nil
         }
@@ -394,17 +538,61 @@ public final class SystemMetricsCollector: @unchecked Sendable {
         )
     }
 
-    // MARK: - Uptime (sysctl kern.boottime) & Thermal Pressure
+    private func resolveVolumeName(url: URL, mountPath: String, isSystemVolume: Bool) -> String {
+        if let cached = self.cachedVolumeNamesByPath[mountPath], !cached.isEmpty {
+            return cached
+        }
+        // Only request .volumeNameKey (never capacity keys) so this never triggers CacheDelete XPC.
+        let resolved: String
+        if let rawName = (try? url.resourceValues(forKeys: [.volumeNameKey]))?.volumeName,
+           !rawName.isEmpty
+        {
+            resolved = rawName
+        } else {
+            resolved = isSystemVolume ? "Macintosh HD" : url.lastPathComponent
+        }
+        self.cachedVolumeNamesByPath[mountPath] = resolved
+        return resolved
+    }
 
-    private func sampleUptimeSeconds() -> TimeInterval {
+    private static func listMountedStatFS() -> [statfs] {
+        let count = getfsstat(nil, 0, MNT_NOWAIT)
+        guard count > 0 else { return [] }
+
+        let capacity = Int(count) + 4
+        var buffer = Array<Darwin.statfs>(repeating: Darwin.statfs(), count: capacity)
+        let bufferSize = Int32(capacity * MemoryLayout<Darwin.statfs>.stride)
+        let actualCount = getfsstat(&buffer, bufferSize, MNT_NOWAIT)
+        guard actualCount > 0 else { return [] }
+
+        return Array(buffer.prefix(min(Int(actualCount), buffer.count)))
+    }
+
+    private static func extractMountPath<T>(from tuple: T) -> String {
+        withUnsafeBytes(of: tuple) { rawBuffer in
+            let bytes = rawBuffer.bindMemory(to: UInt8.self)
+            let length = bytes.firstIndex(of: 0) ?? bytes.count
+            return String(decoding: bytes.prefix(length), as: UTF8.self)
+        }
+    }
+
+    // MARK: - Uptime (Cached kern.boottime) & Thermal Pressure
+
+    private static func readBootEpoch() -> TimeInterval? {
         var boottime = timeval()
         var size = MemoryLayout<timeval>.stride
         let status = sysctlbyname("kern.boottime", &boottime, &size, nil, 0)
         guard status == 0, boottime.tv_sec > 0 else {
+            return nil
+        }
+        return Double(boottime.tv_sec)
+    }
+
+    private func sampleUptimeSeconds() -> TimeInterval {
+        guard let bootEpoch = self.cachedBootEpoch else {
             return 0
         }
-        let now = Date().timeIntervalSince1970
-        return max(0, now - Double(boottime.tv_sec))
+        return max(0, Date().timeIntervalSince1970 - bootEpoch)
     }
 
     private func sampleThermalState() -> ThermalPressure {
@@ -417,14 +605,15 @@ public final class SystemMetricsCollector: @unchecked Sendable {
         }
     }
 
-    // MARK: - Battery Telemetry (IOKit PowerSources + AppleSmartBattery)
+    // MARK: - Battery Telemetry (IOKit PowerSources + Cached AppleSmartBattery Handle)
 
-    private func sampleBattery() -> BatteryMetrics {
+    private func sampleBattery(includeTemperature: Bool) -> BatteryMetrics {
         guard let powerInfo = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
               let powerList = IOPSCopyPowerSourcesList(powerInfo)?.takeRetainedValue() as? [CFTypeRef],
               !powerList.isEmpty
         else {
             self.fullChargeSinceDate = nil
+            self.cachedBatteryTemperatureC = nil
             return .none
         }
 
@@ -449,6 +638,7 @@ public final class SystemMetricsCollector: @unchecked Sendable {
 
         guard let desc = batteryDescription else {
             self.fullChargeSinceDate = nil
+            self.cachedBatteryTemperatureC = nil
             return .none
         }
 
@@ -464,7 +654,14 @@ public final class SystemMetricsCollector: @unchecked Sendable {
         let powerState = desc[kIOPSPowerSourceStateKey] as? String
         let isPluggedIn = (powerState == kIOPSACPowerValue)
         let isCharging = Self.boolValue(from: desc[kIOPSIsChargingKey]) ?? false
-        let temperatureC = self.readBatteryTemperatureC()
+
+        let temperatureC: Double?
+        if includeTemperature {
+            temperatureC = self.readBatteryTemperatureC()
+            self.cachedBatteryTemperatureC = temperatureC
+        } else {
+            temperatureC = self.cachedBatteryTemperatureC
+        }
 
         let fullChargeDurationSeconds: Int
         if isPluggedIn && chargePercent >= 98 {
@@ -491,25 +688,33 @@ public final class SystemMetricsCollector: @unchecked Sendable {
     }
 
     private func readBatteryTemperatureC() -> Double? {
-        // 1. Classic AppleSmartBattery top-level "Temperature" or nested BatteryData["Temperature"]
-        if let temp = self.readBatteryTemperature(fromServiceClass: "AppleSmartBattery") {
-            return temp
+        if self.cachedBatteryService != 0 {
+            if let temp = Self.readBatteryTemperature(from: self.cachedBatteryService) {
+                return temp
+            }
+            // Cached handle became invalid or stopped reporting temperature; release and re-lookup.
+            IOObjectRelease(self.cachedBatteryService)
+            self.cachedBatteryService = 0
         }
+
+        // 1. Classic AppleSmartBattery top-level "Temperature" or nested BatteryData["Temperature"]
         // 2. macOS 26+ Apple Silicon exposes battery temperature under AppleSmartBatteryPack -> BatteryData["Temperature"]
-        if let temp = self.readBatteryTemperature(fromServiceClass: "AppleSmartBatteryPack") {
-            return temp
+        for serviceClass in ["AppleSmartBattery", "AppleSmartBatteryPack"] {
+            let service = IOServiceGetMatchingService(
+                kIOMainPortDefault,
+                IOServiceMatching(serviceClass)
+            )
+            guard service != 0 else { continue }
+            if let temp = Self.readBatteryTemperature(from: service) {
+                self.cachedBatteryService = service
+                return temp
+            }
+            IOObjectRelease(service)
         }
         return nil
     }
 
-    private func readBatteryTemperature(fromServiceClass serviceClass: String) -> Double? {
-        let service = IOServiceGetMatchingService(
-            kIOMainPortDefault,
-            IOServiceMatching(serviceClass)
-        )
-        guard service != 0 else { return nil }
-        defer { IOObjectRelease(service) }
-
+    private static func readBatteryTemperature(from service: io_service_t) -> Double? {
         if let rawTop = IORegistryEntryCreateCFProperty(
             service,
             "Temperature" as CFString,

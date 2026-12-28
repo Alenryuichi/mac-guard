@@ -4,6 +4,21 @@ All notable changes to **MacGuard** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.0] - 2026-12-28
+
+### Performance & Energy Architecture
+- **Pure AppKit `NSStatusItem` + Truly Lazy `NSPopover` (`StatusBarController`)**: Replaced SwiftUI `MenuBarExtra` with a pure AppKit `NSStatusItem` using pre-rendered `@2x` bitmap badges (`GuardHealth × Light/Dark`), strict title deduplication, and a lazy `NSPopover` whose `contentViewController` is freed (`nil`) immediately upon close to slash idle RAM and eliminate background SwiftUI layout/redraw storms.
+- **Screen-Off / Lock-Screen Pause, Timer Coalescing & Event-Driven Keep-Awake**: Pauses UI metrics and guard loops completely when the display sleeps, locks, or resigns active (and when the popover is closed with all menu bar metrics hidden), coalesces timers via `Task.sleep(for:tolerance:)` (`2s` open / `3s` closed / `5s` Low Power Mode), caches `L10n` across ticks, and observes AC/battery transitions immediately via `IOPSNotificationCreateRunLoopSource`.
+- **Zero-CacheDelete, Zero-`top`, Native `libproc`/IOKit Telemetry Spine**:
+  - Added `SystemMetricsCollector.SampleOptions` (`.menuBarFast`, `.slowBackground`, `.full`), POSIX `statfs(2)`/`getfsstat` disk free accounting (`<0.02ms`, zero CacheDelete XPC on fast ticks; `.volumeAvailableCapacityForImportantUsageKey` queried only on popover open / 60s), cached `kern.boottime`, and a cached `AppleSmartBattery` `io_service_t` handle.
+  - Added `NativeProcessInspector` (`KERN_PROC_ALL`/`libproc` PID lookup, `IOPMrootDomain` `SleepDisabled` via IOKit, `PropertyListSerialization` SoftwareUpdate plist reader, `state.json` zero-subprocess reader, and fast single-`/bin/ps` fallback completely replacing `/usr/bin/top -l 1` and `/usr/bin/pgrep`).
+  - Eliminated ~400–500 cross-UID `EPERM` `proc_pid_rusage` syscalls per sweep in `MemoryPressureMonitor`.
+  - Deduplicated `launchctl print` calls and added 5-minute TTL caching (invalidated on every privileged mutation or manual refresh) for static 24×7 Host checks and SHA-256 artifact audits in `GuardService`.
+- **Zero-Polling `<10ms` Event-Driven Clamshell Guard & Root Helper (`/usr/local/libexec/macguard-helper`)**:
+  - Replaced the 15-second `macguard-clamshell.sh` Bash polling daemon with native event-driven `ClamshellEventGuard` (`IOPSNotificationCreateRunLoopSource` + Darwin `notify_register_dispatch("com.apple.system.thermalpressurelevel")` + `KeepAlive = { SuccessfulExit = false }`, zero `StartInterval`).
+  - Atomically installs a root-owned (`0755 root:wheel`) headless helper binary at `/usr/local/libexec/macguard-helper` (audited by SHA-256 in `HostArtifactAudit` and removed cleanly by `uninstallDaemon()`), enforcing `geteuid() == 0` (exit `4` as non-root) on internal `clamshell-guard` and `sample-daemons` subcommands, and upgrading `macguard-watchdog.sh` to `<5ms` `libproc` daemon sampling with atomic `0644` `/var/run/macguard-watchdog/state.json`.
+- **Fast Companion CLI `1.2.0`**: Eliminated redundant `mdutil`/`fdesetup`/`tmutil`/log/second-`ps`/CacheDelete overhead from `macguard-cli status`, cutting wall-clock latency dramatically while preserving the full Agent-Only JSON contract and zero-`AppKit` headless linkage.
+
 ## [1.1.0] - 2026-12-28
 
 ### Added

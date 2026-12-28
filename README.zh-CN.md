@@ -42,9 +42,9 @@ MacGuard 静默常驻在 macOS 菜单栏（`LSUIElement`，不占 Dock 栏），
 
 | 模块 | 功能说明 | 权限要求 |
 | --- | --- | --- |
-| **克制的顶栏状态监控** | Braun 风格 `24` 状态标与翡翠绿/橙/红健康 LED，配合等宽数字显示 `CPU%`、可选 `RAM%` 与 `↑↓` 实时网速；零宽度抖动，不占 Dock。 | 普通用户 |
-| **系统、热节流、Uptime 与电池健康** | 每 2 秒基于 Mach/sysctl/IOKit 低开销采样 CPU（用户/系统拆解）、内存、Swap、连续运行时间（`kern.boottime`）、热降频预警，以及 MacBook 专属电池温度/长期满电提醒。 | 普通用户 |
-| **免 Root 防休眠与合盖防休眠** | 基于原生 `IOPMAssertion` 一键切换「关 / 仅插电 / 常开」，支持息屏省电及低电量自动暂停（15% / 20% / 30%）；MacBook 另提供 **合盖防休眠**（`pmset -a disablesleep 1`），搭配按需 15 秒 root 安全守护，拔电、低电量持续掉电或严重过热时自动恢复正常休眠。 | 普通用户 / 合盖需管理员 |
+| **克制的顶栏状态监控** | 纯 AppKit `NSStatusItem` + 预渲染 `@2x` Braun `24` 状态标与健康 LED，标题变化严格去重；真正按需创建的懒加载 `NSPopover`（关闭时零 SwiftUI 视图树驻留内存），息屏/锁屏自动暂停采样，不占 Dock。 | 普通用户 |
+| **系统、热节流、Uptime 与电池健康** | 基于 Mach/`sysctl`/`statfs(2)`/IOKit 的超低开销采样（快周期零 CacheDelete XPC、缓存 `kern.boottime` 与 `AppleSmartBattery` 句柄、系统定时器容差合并），实时监控 CPU、内存、Swap、连续运行时间、热降频预警与 MacBook 电池健康。 | 普通用户 |
+| **免 Root 防休眠与合盖防休眠** | 基于原生 `IOPMAssertion` + 事件驱动 `IOPSNotificationCreateRunLoopSource` 一键切换「关 / 仅插电 / 常开」，支持息屏省电与低电量保护；MacBook 另提供 **合盖防休眠**（`pmset -a disablesleep 1`），搭配零轮询 `<10ms` 事件驱动 root 安全守护（`/usr/local/libexec/macguard-helper clamshell-guard`），拔电、低电量掉电或严重过热时毫秒级自动恢复正常休眠。 | 普通用户 / 合盖需管理员 |
 | **7×24 主机就绪度与一键 Apply All** | 独立的 **24×7 主机** 标签页自动检查插电 `pmset -c` 深度加固（`sleep`/`disksleep`/`womp`/`standby`/`autopoweroff`/`ttyskeepawake`/`tcpkeepalive`）、后台守护与开机自启、守护脚本 SHA-256 同步与 POSIX 权限审计、系统自动更新重启、MacBook 合盖防休眠、FileVault 与只读 SSH/屏幕共享状态；支持 **一键应用全部 7×24 配置**，单次管理员授权完成全部可执行项（绝不自动修改 FileVault 或远程共享服务）。 | 应用时管理员授权 |
 | **后台守护清理、重启告警与外部心跳** | 每 5 分钟静默巡检 `fseventsd`、`mds`、`mds_stores`（含二次复检与冷却期），支持异常重启上线告警（`NOTIFY_ON_BOOT=1`），并可选配置外部失联心跳（Healthchecks.io / Uptime Kuma / 自定义 HTTPS，`0600` 凭据）。 | 安装/保存时管理员授权 |
 | **全卷磁盘空间 & APFS 快照瘦身** | 监控 `/` 与所有可写外置卷的真实非可清除剩余空间，检测本地 APFS 快照数量并支持一键 `tmutil thinlocalsnapshots` 安全瘦身（不碰用户文件）。 | 瘦身时管理员授权 |
@@ -84,9 +84,11 @@ mac-guard/
 │   ├── generate-icon.swift                  # 生成 macOS HIG 图标与多尺寸 AppIcon.icns
 │   └── package-app.sh                       # Release 构建、图标打包、Info.plist、去隔离与签名
 ├── Sources/
-│   ├── MacGuardCore/                        # 纯核心层：采样、KeepAwake、Webhook、心跳、权限/电源审计、守护
+│   ├── MacGuardCore/                        # 纯核心层：低开销采样、libproc/IOKit 检查、KeepAwake、Webhook、心跳、事件驱动合盖守护
 │   │   ├── Models.swift
 │   │   ├── SystemMetricsCollector.swift
+│   │   ├── NativeProcessInspector.swift
+│   │   ├── ClamshellEventGuard.swift
 │   │   ├── KeepAwakeController.swift
 │   │   ├── WebhookNotifier.swift
 │   │   ├── HeartbeatSupport.swift
@@ -98,12 +100,12 @@ mac-guard/
 │   │       ├── macguard-watchdog.sh
 │   │       ├── macguard-watchdog.conf
 │   │       ├── io.github.macguard.watchdog.plist
-│   │       ├── macguard-clamshell.sh
 │   │       └── io.github.macguard.clamshell.plist
-│   ├── MacGuardCLI/                         # 无界面只读伴随 CLI（`macguard-cli`）
+│   ├── MacGuardCLI/                         # 无界面伴随 CLI（`macguard-cli`）与 root 守护助手（`macguard-helper`）
 │   │   └── MacGuardCLIMain.swift
-│   └── MacGuard/                            # 原生 macOS 13+ SwiftUI MenuBarExtra 界面
+│   └── MacGuard/                            # 原生 macOS 13+ AppKit NSStatusItem + 懒加载 SwiftUI NSPopover 界面
 │       ├── MacGuardApp.swift
+│       ├── StatusBarController.swift
 │       ├── L10n.swift
 │       ├── GuardViewModel.swift
 │       ├── MenuBarLabelView.swift
@@ -189,10 +191,12 @@ SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
 | 用途 | 路径 |
 | --- | --- |
 | 守护巡检脚本 | `/usr/local/libexec/macguard-watchdog.sh` |
+| 原生 root 守护助手（`0755 root:wheel`） | `/usr/local/libexec/macguard-helper` |
 | 守护策略配置 | `/usr/local/etc/macguard-watchdog.conf` |
 | Webhook 密钥配置（`0600`） | `/usr/local/etc/macguard-watchdog.webhook` |
 | 外部心跳密钥配置（`0600`） | `/usr/local/etc/macguard-watchdog.heartbeat` |
 | LaunchDaemon 描述文件 | `/Library/LaunchDaemons/io.github.macguard.watchdog.plist` |
+| 守护实时指标快照（`0644`） | `/var/run/macguard-watchdog/state.json` |
 | 运行日志 | `/var/log/macguard-watchdog.log` |
 | 内置伴随 CLI | `/Applications/MacGuard.app/Contents/MacOS/macguard-cli` |
 

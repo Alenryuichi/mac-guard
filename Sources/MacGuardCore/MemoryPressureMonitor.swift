@@ -220,9 +220,12 @@ public enum MemoryPressureMonitor {
 
     /// Parses a single line from `/bin/ps -A -o pid=,uid=,%cpu=,rss=,state=,comm=` into a `MemoryProcessSample`.
     /// Never reads or parses `argv`; only consumes the executable `comm` column.
+    /// When `currentUID` is non-nil and non-zero, `physFootprintReader` is skipped for rows whose
+    /// `uid != currentUID` to avoid guaranteed `EPERM` syscalls while preserving RSS fallback.
     public static func parsePSMemoryLine(
         _ line: String,
-        physFootprintReader: ((Int32) -> Int?)? = nil
+        physFootprintReader: ((Int32) -> Int?)? = nil,
+        currentUID: Int? = nil
     ) -> MemoryProcessSample? {
         var index = line.startIndex
         let end = line.endIndex
@@ -267,8 +270,15 @@ public enum MemoryPressureMonitor {
         guard !sanitizedName.isEmpty else { return nil }
 
         let rssMB = max(0, Int((Double(rssKB) / 1024.0).rounded()))
+        let shouldProbeFootprint: Bool
+        if let callerUID = currentUID, callerUID != 0, uid != callerUID {
+            shouldProbeFootprint = false
+        } else {
+            shouldProbeFootprint = true
+        }
+
         let physFootprintMB: Int?
-        if let reader = physFootprintReader, pid > 1, pid <= Int(Int32.max) {
+        if shouldProbeFootprint, let reader = physFootprintReader, pid > 1, pid <= Int(Int32.max) {
             physFootprintMB = reader(Int32(pid))
         } else {
             physFootprintMB = nil
@@ -285,20 +295,22 @@ public enum MemoryPressureMonitor {
         )
     }
 
-    /// Samples live processes via read-only `ps -o comm=` (never `args=`) and enriches each process
-    /// with Darwin `phys_footprint` via `proc_pid_rusage` (gracefully falling back to RSS on `EPERM`).
-    public static func readProcessSamples(
-        excludingPID: Int? = Int(getpid()),
-        timeout: TimeInterval = 5.0
+    /// Parses full `/bin/ps` output into `MemoryProcessSample` entries, skipping cross-UID
+    /// `proc_pid_rusage` probes when running as non-root (`currentUID != 0 && row.uid != currentUID`).
+    public static func parsePSMemoryOutput(
+        _ output: String,
+        excludingPID: Int? = nil,
+        currentUID: Int = Int(geteuid()),
+        physFootprintReader: ((Int32) -> Int?)? = nil
     ) -> [MemoryProcessSample] {
-        let output = Self.runPSCommand(timeout: timeout)
         guard !output.isEmpty else { return [] }
 
         var samples: [MemoryProcessSample] = []
         for rawLine in output.split(whereSeparator: \.isNewline) {
             guard let sample = Self.parsePSMemoryLine(
                 String(rawLine),
-                physFootprintReader: Self.readPhysFootprintMB(pid:)
+                physFootprintReader: physFootprintReader,
+                currentUID: currentUID
             ) else {
                 continue
             }
@@ -311,6 +323,24 @@ public enum MemoryPressureMonitor {
             samples.append(sample)
         }
         return samples
+    }
+
+    /// Samples live processes via read-only `ps -o comm=` (never `args=`) and enriches same-user
+    /// (or all, when running as root) processes with Darwin `phys_footprint` via `proc_pid_rusage`,
+    /// skipping guaranteed-`EPERM` cross-UID syscalls and gracefully falling back to RSS.
+    public static func readProcessSamples(
+        excludingPID: Int? = Int(getpid()),
+        timeout: TimeInterval = 5.0
+    ) -> [MemoryProcessSample] {
+        let output = Self.runPSCommand(timeout: timeout)
+        guard !output.isEmpty else { return [] }
+
+        return Self.parsePSMemoryOutput(
+            output,
+            excludingPID: excludingPID,
+            currentUID: Int(geteuid()),
+            physFootprintReader: Self.readPhysFootprintMB(pid:)
+        )
     }
 
     /// Returns the top memory consumers as structured attribution entries, ranked by effective memory

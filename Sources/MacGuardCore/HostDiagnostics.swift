@@ -495,7 +495,7 @@ public struct CLIDoctorReport: Codable, Equatable, Sendable {
 
 public enum HostDiagnostics {
     public static let schemaVersion = 1
-    public static let cliVersion = "1.1.0"
+    public static let cliVersion = "1.2.0"
     public static let cliVersionText = "MacGuard CLI \(cliVersion)"
     public static let installedHeartbeatPath = GuardService.installedHeartbeatPath
     public static let outputEnvVarName = "MACGUARD_OUTPUT"
@@ -1572,7 +1572,7 @@ public enum HostDiagnostics {
             ("watchdog_heartbeat", Self.installedHeartbeatPath, true),
             ("watchdog_log", resolvedLogPath, false),
             ("clamshell_plist", GuardService.installedClamshellPlistPath, false),
-            ("clamshell_script", GuardService.installedClamshellScriptPath, false)
+            ("macguard_helper", GuardService.installedHelperPath, false)
         ]
 
         return specs.map { spec in
@@ -1614,16 +1614,32 @@ public enum HostDiagnostics {
     // MARK: - Live Sampling & Report Builders
 
     /// Takes two samples separated by `intervalSeconds` (~150ms by default) so CPU and
-    /// network throughput deltas are populated accurately in one-shot CLI invocations.
+    /// network throughput deltas are populated accurately in one-shot CLI invocations
+    /// without invoking slow CacheDelete XPC.
     public static func sampleMetricsForCLI(
         collector: SystemMetricsCollector = SystemMetricsCollector(),
         intervalSeconds: TimeInterval = 0.15
     ) -> SystemMetrics {
-        _ = collector.sample()
+        let baselineOptions = SystemMetricsCollector.SampleOptions.menuBarFast(
+            showCPU: true,
+            showMemory: false,
+            showNetwork: true
+        )
+        let finalOptions = SystemMetricsCollector.SampleOptions(
+            includeCPU: true,
+            includeMemory: true,
+            includeNetwork: true,
+            includeDisk: true,
+            includePurgeableDisk: false,
+            includeBattery: true,
+            includeBatteryTemperature: true,
+            includeThermal: true
+        )
+        _ = collector.sample(options: baselineOptions)
         if intervalSeconds > 0 {
             Thread.sleep(forTimeInterval: intervalSeconds)
         }
-        return collector.sample()
+        return collector.sample(options: finalOptions)
     }
 
     public static func collectStatusReport(
@@ -1631,21 +1647,42 @@ public enum HostDiagnostics {
         collector: SystemMetricsCollector = SystemMetricsCollector(),
         sampleIntervalSeconds: TimeInterval = 0.15
     ) -> CLIStatusReport {
-        // Take initial CPU/network baseline before snapshot collection so one-shot CLI
-        // invocations measure an accurate multi-hundred-millisecond delta without extra latency.
-        _ = collector.sample()
+        // Take ultra-light CPU/network baseline before snapshot collection (0 disk / 0 CacheDelete XPC).
+        let baselineOptions = SystemMetricsCollector.SampleOptions.menuBarFast(
+            showCPU: true,
+            showMemory: false,
+            showNetwork: true
+        )
+        let finalOptions = SystemMetricsCollector.SampleOptions(
+            includeCPU: true,
+            includeMemory: true,
+            includeNetwork: true,
+            includeDisk: true,
+            includePurgeableDisk: false,
+            includeBattery: true,
+            includeBatteryTemperature: true,
+            includeThermal: true
+        )
+        _ = collector.sample(options: baselineOptions)
         let baselineTime = Date()
-        let snapshot = service.collectSnapshot(includeSpotlightAndLogs: true)
+        // Reuse ONE `MemoryPressureMonitor.readProcessSamples()` call for both runaway detection
+        // and top memory consumers, and pass `includeSpotlightAndLogs: false` to skip slow
+        // `mdutil`/`fdesetup`/`tmutil`/log reads on `status`.
+        let processSamples = MemoryPressureMonitor.readProcessSamples()
+        let snapshot = service.collectSnapshot(
+            includeSpotlightAndLogs: false,
+            processSamples: processSamples
+        )
+        let memoryPressure = MemoryPressureMonitor.readKernelMemoryPressureLevel()
+        let topMemoryConsumers = MemoryPressureMonitor.topMemoryConsumers(
+            samples: processSamples,
+            limit: 3
+        )
         let elapsed = Date().timeIntervalSince(baselineTime)
         if sampleIntervalSeconds > elapsed {
             Thread.sleep(forTimeInterval: sampleIntervalSeconds - elapsed)
         }
-        let metrics = collector.sample()
-        let memoryPressure = MemoryPressureMonitor.readKernelMemoryPressureLevel()
-        let topMemoryConsumers = MemoryPressureMonitor.topMemoryConsumers(
-            samples: MemoryPressureMonitor.readProcessSamples(),
-            limit: 3
-        )
+        let metrics = collector.sample(options: finalOptions)
         return Self.buildStatusReport(
             snapshot: snapshot,
             metrics: metrics,
@@ -1661,9 +1698,29 @@ public enum HostDiagnostics {
         collector: SystemMetricsCollector = SystemMetricsCollector(),
         sampleIntervalSeconds: TimeInterval = 0.15
     ) -> CLIDoctorReport {
-        _ = collector.sample()
+        let baselineOptions = SystemMetricsCollector.SampleOptions.menuBarFast(
+            showCPU: true,
+            showMemory: false,
+            showNetwork: true
+        )
+        let finalOptions = SystemMetricsCollector.SampleOptions(
+            includeCPU: true,
+            includeMemory: true,
+            includeNetwork: true,
+            includeDisk: true,
+            includePurgeableDisk: false,
+            includeBattery: true,
+            includeBatteryTemperature: true,
+            includeThermal: true
+        )
+        _ = collector.sample(options: baselineOptions)
         let baselineTime = Date()
-        let snapshot = service.collectSnapshot(includeSpotlightAndLogs: true)
+        let processSamples = MemoryPressureMonitor.readProcessSamples()
+        let snapshot = service.collectSnapshot(
+            includeSpotlightAndLogs: true,
+            forceFresh: true,
+            processSamples: processSamples
+        )
         let securityPosture = Self.readSecurityPosture()
         let artifacts = Self.inspectDaemonArtifacts(logPath: snapshot.config.logFile)
         let memoryPressure = MemoryPressureMonitor.readKernelMemoryPressureLevel()
@@ -1671,7 +1728,7 @@ public enum HostDiagnostics {
         if sampleIntervalSeconds > elapsed {
             Thread.sleep(forTimeInterval: sampleIntervalSeconds - elapsed)
         }
-        let metrics = collector.sample()
+        let metrics = collector.sample(options: finalOptions)
         let heartbeatConfigured = snapshot.heartbeatConfiguredOnHost
             || (artifacts.first(where: { $0.id == "watchdog_heartbeat" })?.exists ?? false)
         return Self.buildDoctorReport(

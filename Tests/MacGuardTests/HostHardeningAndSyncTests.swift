@@ -36,13 +36,13 @@ final class HostHardeningAndSyncTests: XCTestCase {
 
         let bundledWdScript = bundledDir.appendingPathComponent("macguard-watchdog.sh")
         let bundledWdPlist = bundledDir.appendingPathComponent("io.github.macguard.watchdog.plist")
-        let bundledCsScript = bundledDir.appendingPathComponent("macguard-clamshell.sh")
+        let bundledHelper = bundledDir.appendingPathComponent("macguard-cli")
         let bundledCsPlist = bundledDir.appendingPathComponent("io.github.macguard.clamshell.plist")
 
-        try "#!/bin/bash\necho watchdog-v1.1.0\n".write(to: bundledWdScript, atomically: true, encoding: .utf8)
-        try "<plist>watchdog-v1.1.0</plist>\n".write(to: bundledWdPlist, atomically: true, encoding: .utf8)
-        try "#!/bin/bash\necho clamshell-v1.1.0\n".write(to: bundledCsScript, atomically: true, encoding: .utf8)
-        try "<plist>clamshell-v1.1.0</plist>\n".write(to: bundledCsPlist, atomically: true, encoding: .utf8)
+        try "#!/bin/bash\necho watchdog-v1.2.0\n".write(to: bundledWdScript, atomically: true, encoding: .utf8)
+        try "<plist>watchdog-v1.2.0</plist>\n".write(to: bundledWdPlist, atomically: true, encoding: .utf8)
+        try "helper-binary-v1.2.0\n".write(to: bundledHelper, atomically: true, encoding: .utf8)
+        try "<plist>clamshell-v1.2.0</plist>\n".write(to: bundledCsPlist, atomically: true, encoding: .utf8)
 
         let installedPaths = HostArtifactAuditPaths(
             libexecDirectory: libexecDir.path,
@@ -52,6 +52,7 @@ final class HostHardeningAndSyncTests: XCTestCase {
             watchdogConfigPath: etcDir.appendingPathComponent("macguard-watchdog.conf").path,
             watchdogWebhookPath: etcDir.appendingPathComponent("macguard-watchdog.webhook").path,
             watchdogHeartbeatPath: etcDir.appendingPathComponent("macguard-watchdog.heartbeat").path,
+            helperBinaryPath: libexecDir.appendingPathComponent("macguard-helper").path,
             clamshellScriptPath: libexecDir.appendingPathComponent("macguard-clamshell.sh").path,
             clamshellPlistPath: launchDaemonsDir.appendingPathComponent("io.github.macguard.clamshell.plist").path
         )
@@ -59,7 +60,8 @@ final class HostHardeningAndSyncTests: XCTestCase {
         let bundledPaths = BundledDaemonArtifactPaths(
             watchdogScriptPath: bundledWdScript.path,
             watchdogPlistPath: bundledWdPlist.path,
-            clamshellScriptPath: bundledCsScript.path,
+            helperBinaryPath: bundledHelper.path,
+            clamshellScriptPath: nil,
             clamshellPlistPath: bundledCsPlist.path
         )
 
@@ -165,6 +167,7 @@ final class HostHardeningAndSyncTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o775], ofItemAtPath: fixture.libexecDir.path)
         try self.copyBundled(fixture.bundledPaths.watchdogScriptPath, to: fixture.installedPaths.watchdogScriptPath, mode: 0o755)
         try self.copyBundled(fixture.bundledPaths.watchdogPlistPath, to: fixture.installedPaths.watchdogPlistPath, mode: 0o644)
+        try self.copyBundled(fixture.bundledPaths.helperBinaryPath, to: fixture.installedPaths.helperBinaryPath, mode: 0o755)
         try self.writeFile("FSEVENTSD_MAX_MB=4096\n", to: fixture.installedPaths.watchdogConfigPath, mode: 0o644)
         try self.writeFile("WEBHOOK_URL=https://example.invalid/secret\n", to: fixture.installedPaths.watchdogWebhookPath, mode: 0o600)
         try self.writeFile("HEARTBEAT_URL=https://hc-ping.com/secret\n", to: fixture.installedPaths.watchdogHeartbeatPath, mode: 0o600)
@@ -182,6 +185,7 @@ final class HostHardeningAndSyncTests: XCTestCase {
         XCTAssertTrue(audit.watchdogInstalled)
         XCTAssertFalse(audit.clamshellInstalled)
         XCTAssertFalse(audit.needsSync)
+        XCTAssertFalse(audit.helperNeedsSync)
         XCTAssertFalse(audit.hasPermissionAnomaly)
         XCTAssertFalse(audit.needsAttention)
         XCTAssertTrue(audit.driftedArtifacts.isEmpty)
@@ -194,6 +198,7 @@ final class HostHardeningAndSyncTests: XCTestCase {
 
         try self.writeFile("#!/bin/bash\necho watchdog-v1.0.0\n", to: fixture.installedPaths.watchdogScriptPath, mode: 0o755)
         try self.copyBundled(fixture.bundledPaths.watchdogPlistPath, to: fixture.installedPaths.watchdogPlistPath, mode: 0o644)
+        try self.copyBundled(fixture.bundledPaths.helperBinaryPath, to: fixture.installedPaths.helperBinaryPath, mode: 0o755)
 
         let audit = GuardService.auditHostArtifacts(
             installedPaths: fixture.installedPaths,
@@ -209,6 +214,7 @@ final class HostHardeningAndSyncTests: XCTestCase {
         XCTAssertTrue(audit.watchdogNeedsSync)
         XCTAssertFalse(audit.clamshellInstalled)
         XCTAssertFalse(audit.clamshellNeedsSync)
+        XCTAssertFalse(audit.helperNeedsSync)
         XCTAssertTrue(audit.needsSync)
         XCTAssertFalse(audit.hasPermissionAnomaly)
         XCTAssertTrue(audit.permissionAnomalies.isEmpty)
@@ -217,14 +223,15 @@ final class HostHardeningAndSyncTests: XCTestCase {
         XCTAssertNotEqual(audit.driftedArtifacts.first?.bundledSHA256, audit.driftedArtifacts.first?.installedSHA256)
     }
 
-    func testClamshellCheckedOnlyWhenInstalledAndDetectsDriftIndependently() throws {
+    func testClamshellCheckedOnlyWhenInstalledAndDetectsLegacyScriptAndHelperDrift() throws {
         let fixture = try self.makeFixture()
         defer { fixture.cleanup() }
 
-        // Watchdog is up-to-date, clamshell is installed with an older script.
+        // Watchdog is up-to-date, helper is outdated, and legacy macguard-clamshell.sh is still present before upgrade.
         try self.copyBundled(fixture.bundledPaths.watchdogScriptPath, to: fixture.installedPaths.watchdogScriptPath, mode: 0o755)
         try self.copyBundled(fixture.bundledPaths.watchdogPlistPath, to: fixture.installedPaths.watchdogPlistPath, mode: 0o644)
-        try self.writeFile("#!/bin/bash\necho clamshell-v1.0.0\n", to: fixture.installedPaths.clamshellScriptPath, mode: 0o755)
+        try self.writeFile("helper-binary-v1.1.0\n", to: fixture.installedPaths.helperBinaryPath, mode: 0o755)
+        try self.writeFile("#!/bin/bash\necho clamshell-v1.1.0\n", to: fixture.installedPaths.clamshellScriptPath, mode: 0o755)
         try self.copyBundled(fixture.bundledPaths.clamshellPlistPath, to: fixture.installedPaths.clamshellPlistPath, mode: 0o644)
 
         let audit = GuardService.auditHostArtifacts(
@@ -241,9 +248,10 @@ final class HostHardeningAndSyncTests: XCTestCase {
         XCTAssertFalse(audit.watchdogNeedsSync)
         XCTAssertTrue(audit.clamshellInstalled)
         XCTAssertTrue(audit.clamshellNeedsSync)
+        XCTAssertTrue(audit.helperNeedsSync)
         XCTAssertTrue(audit.needsSync)
         XCTAssertFalse(audit.hasPermissionAnomaly)
-        XCTAssertEqual(audit.driftedArtifacts.map(\.kind), [.clamshellScript])
+        XCTAssertEqual(Set(audit.driftedArtifacts.map(\.kind)), Set([.helperBinary, .clamshellScript]))
     }
 
     func testPOSIXAuditFlagsSymlinksOnDirectoriesAndInstalledFiles() throws {
@@ -375,8 +383,9 @@ final class HostHardeningAndSyncTests: XCTestCase {
             watchdogScriptSourcePath: nil,
             watchdogPlistSourcePath: nil,
             syncClamshell: false,
-            clamshellScriptSourcePath: nil,
-            clamshellPlistSourcePath: nil
+            clamshellPlistSourcePath: nil,
+            syncHelper: false,
+            helperSourcePath: nil
         )
         XCTAssertEqual(lines, ["echo \"MACGUARD_DAEMON_SYNC=SKIPPED\""])
         try self.assertPassesBashSyntax((["set -e"] + lines).joined(separator: "\n"), label: "resync-skipped")
@@ -388,8 +397,9 @@ final class HostHardeningAndSyncTests: XCTestCase {
             watchdogScriptSourcePath: "/Applications/MacGuard.app/Contents/Resources/macguard-watchdog.sh",
             watchdogPlistSourcePath: "/Applications/MacGuard.app/Contents/Resources/io.github.macguard.watchdog.plist",
             syncClamshell: true,
-            clamshellScriptSourcePath: "/Applications/MacGuard.app/Contents/Resources/macguard-clamshell.sh",
             clamshellPlistSourcePath: "/Applications/MacGuard.app/Contents/Resources/io.github.macguard.clamshell.plist",
+            syncHelper: true,
+            helperSourcePath: "/Applications/MacGuard.app/Contents/MacOS/macguard-cli",
             targetLogPath: GuardService.defaultLogPath
         )
 
@@ -408,7 +418,10 @@ final class HostHardeningAndSyncTests: XCTestCase {
         XCTAssertLessThan(umask077.lowerBound, mktempRange.lowerBound)
         XCTAssertLessThan(mktempRange.lowerBound, mvRange.lowerBound)
 
-        // Kickstarts loaded daemons cleanly and emits OK marker.
+        // Atomically syncs macguard-helper, removes obsolete macguard-clamshell.sh, kickstarts loaded daemons.
+        XCTAssertTrue(script.contains("install -m 755 -o root -g wheel '/Applications/MacGuard.app/Contents/MacOS/macguard-cli' \"$tmp_helper\""))
+        XCTAssertTrue(script.contains("mv -f \"$tmp_helper\" '/usr/local/libexec/macguard-helper'"))
+        XCTAssertTrue(script.contains("rm -f '/usr/local/libexec/macguard-clamshell.sh'"))
         XCTAssertTrue(script.contains("/bin/launchctl print 'system/io.github.macguard.watchdog'"))
         XCTAssertTrue(script.contains("/bin/launchctl kickstart -k 'system/io.github.macguard.watchdog'"))
         XCTAssertTrue(script.contains("/bin/launchctl print 'system/io.github.macguard.clamshell'"))

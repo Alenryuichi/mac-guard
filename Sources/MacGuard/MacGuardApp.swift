@@ -1,16 +1,43 @@
 import AppKit
-import SwiftUI
 
+@MainActor
 final class MacGuardAppDelegate: NSObject, NSApplicationDelegate {
+    private var viewModel: GuardViewModel?
+    private var statusBarController: StatusBarController?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         Self.installEditMenuForAccessoryApp()
+
+        let vm = GuardViewModel()
+        self.viewModel = vm
+        self.statusBarController = StatusBarController(viewModel: vm)
     }
 
-    /// Accessory apps with only a MenuBarExtra lack a default Edit menu in `NSApp.mainMenu`,
-    /// which prevents standard ⌘V / ⌘C / ⌘X / ⌘A shortcuts inside SwiftUI SecureField/TextField.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        self.statusBarController?.showPopover()
+        return false
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        self.statusBarController?.teardown()
+        self.statusBarController = nil
+        self.viewModel?.stopMonitoring()
+        self.viewModel = nil
+    }
+
+    /// Accessory apps with only an `NSStatusItem` + `NSPopover` lack a default Edit menu in
+    /// `NSApp.mainMenu`, which prevents standard ⌘V / ⌘C / ⌘X / ⌘A shortcuts inside SwiftUI
+    /// `SecureField` / `TextField` controls.
     private static func installEditMenuForAccessoryApp() {
-        let mainMenu = NSApp.mainMenu ?? NSMenu()
+        let mainMenu = NSMenu()
+
+        // First item is the application menu; second item is Edit so shortcuts resolve cleanly.
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "Quit MacGuard", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        mainMenu.addItem(appMenuItem)
 
         let editMenuItem = NSMenuItem(title: "Edit", action: nil, keyEquivalent: "")
         let editMenu = NSMenu(title: "Edit")
@@ -28,17 +55,18 @@ final class MacGuardAppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+/// Pure AppKit entry point — avoids SwiftUI `Settings { EmptyView() }` scene which causes
+/// macOS to open a blank "MacGuard Settings" window on launch/reopen or ⌘,.
 @main
-struct MacGuardApp: App {
-    @NSApplicationDelegateAdaptor(MacGuardAppDelegate.self) private var appDelegate
-    @StateObject private var viewModel = GuardViewModel()
-
-    var body: some Scene {
-        MenuBarExtra {
-            PopoverContentView(viewModel: self.viewModel)
-        } label: {
-            MenuBarLabelView(viewModel: self.viewModel)
+enum MacGuardAppEntry {
+    @MainActor
+    static func main() {
+        let app = NSApplication.shared
+        let delegate = MacGuardAppDelegate()
+        app.delegate = delegate
+        app.setActivationPolicy(.accessory)
+        withExtendedLifetime(delegate) {
+            app.run()
         }
-        .menuBarExtraStyle(.window)
     }
 }

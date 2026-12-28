@@ -7,8 +7,8 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 APP_NAME="${APP_NAME:-MacGuard}"
 CLI_NAME="${CLI_NAME:-macguard-cli}"
 BUNDLE_ID="${BUNDLE_ID:-io.github.macguard.app}"
-APP_VERSION="${APP_VERSION:-1.1.0}"
-BUILD_NUMBER="${BUILD_NUMBER:-3}"
+APP_VERSION="${APP_VERSION:-1.2.0}"
+BUILD_NUMBER="${BUILD_NUMBER:-4}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 UNIVERSAL="${UNIVERSAL:-0}"
 
@@ -139,7 +139,6 @@ for res in \
   "macguard-watchdog.sh" \
   "macguard-watchdog.conf" \
   "io.github.macguard.watchdog.plist" \
-  "macguard-clamshell.sh" \
   "io.github.macguard.clamshell.plist"
 do
   if [ ! -f "${CORE_RESOURCES_SRC}/${res}" ]; then
@@ -149,7 +148,7 @@ do
   cp "${CORE_RESOURCES_SRC}/${res}" "${RESOURCES_DIR}/${res}"
 done
 
-chmod +x "${RESOURCES_DIR}/macguard-watchdog.sh" "${RESOURCES_DIR}/macguard-clamshell.sh"
+chmod +x "${RESOURCES_DIR}/macguard-watchdog.sh"
 
 # Remove extended attributes before signing so codesign stays clean
 /usr/bin/xattr -cr "${APP_BUNDLE}" 2>/dev/null || true

@@ -23,6 +23,7 @@ public enum HostArtifactKind: String, Codable, Equatable, Sendable {
     case watchdogConfig
     case watchdogWebhook
     case watchdogHeartbeat
+    case helperBinary
     case clamshellScript
     case clamshellPlist
     case libexecDirectory
@@ -88,6 +89,7 @@ public struct HostArtifactAuditPaths: Equatable, Sendable {
     public let watchdogConfigPath: String
     public let watchdogWebhookPath: String
     public let watchdogHeartbeatPath: String
+    public let helperBinaryPath: String
     public let clamshellScriptPath: String
     public let clamshellPlistPath: String
 
@@ -99,6 +101,7 @@ public struct HostArtifactAuditPaths: Equatable, Sendable {
         watchdogConfigPath: GuardService.installedConfigPath,
         watchdogWebhookPath: GuardService.installedWebhookPath,
         watchdogHeartbeatPath: HostArtifactAuditPaths.defaultHeartbeatPath,
+        helperBinaryPath: GuardService.installedHelperPath,
         clamshellScriptPath: GuardService.installedClamshellScriptPath,
         clamshellPlistPath: GuardService.installedClamshellPlistPath
     )
@@ -111,6 +114,7 @@ public struct HostArtifactAuditPaths: Equatable, Sendable {
         watchdogConfigPath: String,
         watchdogWebhookPath: String,
         watchdogHeartbeatPath: String,
+        helperBinaryPath: String = GuardService.installedHelperPath,
         clamshellScriptPath: String,
         clamshellPlistPath: String
     ) {
@@ -121,6 +125,7 @@ public struct HostArtifactAuditPaths: Equatable, Sendable {
         self.watchdogConfigPath = watchdogConfigPath
         self.watchdogWebhookPath = watchdogWebhookPath
         self.watchdogHeartbeatPath = watchdogHeartbeatPath
+        self.helperBinaryPath = helperBinaryPath
         self.clamshellScriptPath = clamshellScriptPath
         self.clamshellPlistPath = clamshellPlistPath
     }
@@ -129,17 +134,20 @@ public struct HostArtifactAuditPaths: Equatable, Sendable {
 public struct BundledDaemonArtifactPaths: Equatable, Sendable {
     public let watchdogScriptPath: String?
     public let watchdogPlistPath: String?
+    public let helperBinaryPath: String?
     public let clamshellScriptPath: String?
     public let clamshellPlistPath: String?
 
     public init(
         watchdogScriptPath: String?,
         watchdogPlistPath: String?,
+        helperBinaryPath: String? = nil,
         clamshellScriptPath: String? = nil,
         clamshellPlistPath: String? = nil
     ) {
         self.watchdogScriptPath = watchdogScriptPath
         self.watchdogPlistPath = watchdogPlistPath
+        self.helperBinaryPath = helperBinaryPath
         self.clamshellScriptPath = clamshellScriptPath
         self.clamshellPlistPath = clamshellPlistPath
     }
@@ -151,11 +159,12 @@ public struct HostArtifactAudit: Codable, Equatable, Sendable {
     public let clamshellInstalled: Bool
     public let watchdogNeedsSync: Bool
     public let clamshellNeedsSync: Bool
+    public let helperNeedsSync: Bool
     public let driftedArtifacts: [HostArtifactDrift]
     public let permissionAnomalies: [HostArtifactAnomaly]
 
     public var needsSync: Bool {
-        self.watchdogNeedsSync || self.clamshellNeedsSync
+        self.watchdogNeedsSync || self.clamshellNeedsSync || self.helperNeedsSync
     }
 
     public var hasPermissionAnomaly: Bool {
@@ -172,6 +181,7 @@ public struct HostArtifactAudit: Codable, Equatable, Sendable {
         clamshellInstalled: false,
         watchdogNeedsSync: false,
         clamshellNeedsSync: false,
+        helperNeedsSync: false,
         driftedArtifacts: [],
         permissionAnomalies: []
     )
@@ -182,6 +192,7 @@ public struct HostArtifactAudit: Codable, Equatable, Sendable {
         clamshellInstalled: Bool,
         watchdogNeedsSync: Bool,
         clamshellNeedsSync: Bool,
+        helperNeedsSync: Bool = false,
         driftedArtifacts: [HostArtifactDrift],
         permissionAnomalies: [HostArtifactAnomaly]
     ) {
@@ -190,8 +201,32 @@ public struct HostArtifactAudit: Codable, Equatable, Sendable {
         self.clamshellInstalled = clamshellInstalled
         self.watchdogNeedsSync = watchdogNeedsSync
         self.clamshellNeedsSync = clamshellNeedsSync
+        self.helperNeedsSync = helperNeedsSync
         self.driftedArtifacts = driftedArtifacts
         self.permissionAnomalies = permissionAnomalies
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case state
+        case watchdogInstalled
+        case clamshellInstalled
+        case watchdogNeedsSync
+        case clamshellNeedsSync
+        case helperNeedsSync
+        case driftedArtifacts
+        case permissionAnomalies
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.state = try container.decode(HostArtifactAuditState.self, forKey: .state)
+        self.watchdogInstalled = try container.decode(Bool.self, forKey: .watchdogInstalled)
+        self.clamshellInstalled = try container.decode(Bool.self, forKey: .clamshellInstalled)
+        self.watchdogNeedsSync = try container.decode(Bool.self, forKey: .watchdogNeedsSync)
+        self.clamshellNeedsSync = try container.decode(Bool.self, forKey: .clamshellNeedsSync)
+        self.helperNeedsSync = try container.decodeIfPresent(Bool.self, forKey: .helperNeedsSync) ?? false
+        self.driftedArtifacts = try container.decode([HostArtifactDrift].self, forKey: .driftedArtifacts)
+        self.permissionAnomalies = try container.decode([HostArtifactAnomaly].self, forKey: .permissionAnomalies)
     }
 }
 
@@ -300,7 +335,7 @@ public extension GuardService {
 
     /// Computes SHA-256 of a regular file without following symlinks (`O_NOFOLLOW`).
     /// Never call this on secret files (`.webhook` / `.heartbeat`).
-    static func sha256Hex(regularFileAtPath path: String, maxBytes: Int = 16 * 1024 * 1024) -> String? {
+    static func sha256Hex(regularFileAtPath path: String, maxBytes: Int = 64 * 1024 * 1024) -> String? {
         let fd = Darwin.open(path, O_RDONLY | O_NOFOLLOW)
         guard fd >= 0 else { return nil }
         defer { _ = Darwin.close(fd) }
@@ -345,22 +380,27 @@ public extension GuardService {
     // MARK: Feature #1 Read-Only Audit
 
     /// Performs a read-only `lstat` POSIX permission/symlink/ownership audit and CryptoKit SHA-256
-    /// version comparison against bundled daemon scripts and plists. Never reads secret file contents.
-    func auditHostArtifacts() -> HostArtifactAudit {
+    /// version comparison against bundled daemon scripts, plists, and `macguard-helper`.
+    /// Never reads secret file contents.
+    func auditHostArtifacts(
+        watchdogLoaded: Bool? = nil,
+        clamshellLoaded: Bool? = nil
+    ) -> HostArtifactAudit {
         let bundled = BundledDaemonArtifactPaths(
             watchdogScriptPath: Self.locateSyncBundledResource(filename: "macguard-watchdog.sh")?.path,
             watchdogPlistPath: Self.locateSyncBundledResource(filename: "io.github.macguard.watchdog.plist")?.path,
-            clamshellScriptPath: Self.locateSyncBundledResource(filename: "macguard-clamshell.sh")?.path,
+            helperBinaryPath: Self.locateBundledCLI()?.path,
+            clamshellScriptPath: nil,
             clamshellPlistPath: Self.locateSyncBundledResource(filename: "io.github.macguard.clamshell.plist")?.path
         )
-        let watchdogLoaded = Self.isLaunchdSystemServiceLoaded(label: Self.daemonLabel)
-        let clamshellLoaded = Self.isLaunchdSystemServiceLoaded(label: Self.clamshellDaemonLabel)
+        let resolvedWatchdogLoaded = watchdogLoaded ?? Self.isLaunchdSystemServiceLoaded(label: Self.daemonLabel)
+        let resolvedClamshellLoaded = clamshellLoaded ?? Self.isLaunchdSystemServiceLoaded(label: Self.clamshellDaemonLabel)
 
         return Self.auditHostArtifacts(
             installedPaths: .system,
             bundledPaths: bundled,
-            watchdogLoaded: watchdogLoaded,
-            clamshellLoaded: clamshellLoaded,
+            watchdogLoaded: resolvedWatchdogLoaded,
+            clamshellLoaded: resolvedClamshellLoaded,
             expectedUID: 0,
             expectedGID: 0
         )
@@ -379,21 +419,22 @@ public extension GuardService {
         let wdConfigStat = Self.lstatPath(installedPaths.watchdogConfigPath)
         let wdWebhookStat = Self.lstatPath(installedPaths.watchdogWebhookPath)
         let wdHeartbeatStat = Self.lstatPath(installedPaths.watchdogHeartbeatPath)
-        let csScriptStat = Self.lstatPath(installedPaths.clamshellScriptPath)
+        let helperStat = Self.lstatPath(installedPaths.helperBinaryPath)
+        let csLegacyScriptStat = Self.lstatPath(installedPaths.clamshellScriptPath)
         let csPlistStat = Self.lstatPath(installedPaths.clamshellPlistPath)
 
         let watchdogInstalled = watchdogLoaded
             || wdScriptStat.isPresent
             || wdPlistStat.isPresent
         let clamshellInstalled = clamshellLoaded
-            || csScriptStat.isPresent
+            || csLegacyScriptStat.isPresent
             || csPlistStat.isPresent
         let anyEtcArtifactPresent = wdConfigStat.isPresent
             || wdWebhookStat.isPresent
             || wdHeartbeatStat.isPresent
 
         // Rootless users who have not installed any daemon or host secret file are never penalized.
-        if !watchdogInstalled && !clamshellInstalled && !anyEtcArtifactPresent {
+        if !watchdogInstalled && !clamshellInstalled && !helperStat.isPresent && !anyEtcArtifactPresent {
             return .notInstalled
         }
 
@@ -401,7 +442,7 @@ public extension GuardService {
         var drifted: [HostArtifactDrift] = []
 
         // 1. Audit shared parent directories via lstat (only when relevant artifacts are installed).
-        if watchdogInstalled || clamshellInstalled {
+        if watchdogInstalled || clamshellInstalled || helperStat.isPresent {
             Self.auditDirectoryMetadata(
                 kind: .libexecDirectory,
                 path: installedPaths.libexecDirectory,
@@ -475,19 +516,35 @@ public extension GuardService {
             }
         }
 
-        // 3. Audit Clamshell files ONLY when installed or active.
-        var clamshellNeedsSync = false
-        if clamshellInstalled {
-            let csScriptPOSIXOK = Self.auditRegularFileMetadata(
-                kind: .clamshellScript,
-                path: installedPaths.clamshellScriptPath,
-                statResult: csScriptStat,
+        // 2b. Audit root-owned `/usr/local/libexec/macguard-helper` binary whenever watchdog,
+        // clamshell, or the helper itself is present (SHA-256 vs bundled `macguard-cli`, 0755 root:wheel).
+        var helperNeedsSync = false
+        if watchdogInstalled || clamshellInstalled || helperStat.isPresent {
+            let helperPOSIXOK = Self.auditRegularFileMetadata(
+                kind: .helperBinary,
+                path: installedPaths.helperBinaryPath,
+                statResult: helperStat,
                 expectedMode: 0o755,
                 expectedUID: expectedUID,
                 expectedGID: expectedGID,
                 requiredWhenSectionActive: false,
                 anomalies: &anomalies
             )
+            if Self.compareArtifactSHA256(
+                kind: .helperBinary,
+                installedPath: installedPaths.helperBinaryPath,
+                bundledPath: bundledPaths.helperBinaryPath,
+                installedStat: helperStat,
+                posixAllowsRead: helperPOSIXOK,
+                drifted: &drifted
+            ) {
+                helperNeedsSync = true
+            }
+        }
+
+        // 3. Audit Clamshell files ONLY when installed or active.
+        var clamshellNeedsSync = false
+        if clamshellInstalled {
             let csPlistPOSIXOK = Self.auditRegularFileMetadata(
                 kind: .clamshellPlist,
                 path: installedPaths.clamshellPlistPath,
@@ -500,16 +557,6 @@ public extension GuardService {
             )
 
             if Self.compareArtifactSHA256(
-                kind: .clamshellScript,
-                installedPath: installedPaths.clamshellScriptPath,
-                bundledPath: bundledPaths.clamshellScriptPath,
-                installedStat: csScriptStat,
-                posixAllowsRead: csScriptPOSIXOK,
-                drifted: &drifted
-            ) {
-                clamshellNeedsSync = true
-            }
-            if Self.compareArtifactSHA256(
                 kind: .clamshellPlist,
                 installedPath: installedPaths.clamshellPlistPath,
                 bundledPath: bundledPaths.clamshellPlistPath,
@@ -517,6 +564,27 @@ public extension GuardService {
                 posixAllowsRead: csPlistPOSIXOK,
                 drifted: &drifted
             ) {
+                clamshellNeedsSync = true
+            }
+
+            // Backward compatibility for pre-v1.2 hosts still carrying legacy `macguard-clamshell.sh`:
+            // flag drift so Apply All / Resync upgrades cleanly to event-driven `macguard-helper`.
+            if csLegacyScriptStat.isPresent {
+                if case .found(let st) = csLegacyScriptStat, (st.st_mode & S_IFMT) == S_IFLNK {
+                    anomalies.append(HostArtifactAnomaly(
+                        kind: .clamshellScript,
+                        path: installedPaths.clamshellScriptPath,
+                        anomaly: .symlinkRefused,
+                        detail: "Legacy clamshell script path must not be a symlink"
+                    ))
+                }
+                let legacyHash = Self.sha256Hex(regularFileAtPath: installedPaths.clamshellScriptPath)
+                drifted.append(HostArtifactDrift(
+                    kind: .clamshellScript,
+                    installedPath: installedPaths.clamshellScriptPath,
+                    bundledSHA256: "obsolete-replaced-by-macguard-helper",
+                    installedSHA256: legacyHash
+                ))
                 clamshellNeedsSync = true
             }
         }
@@ -551,7 +619,7 @@ public extension GuardService {
         let state: HostArtifactAuditState
         if !anomalies.isEmpty {
             state = .permissionAnomaly
-        } else if watchdogNeedsSync || clamshellNeedsSync {
+        } else if watchdogNeedsSync || clamshellNeedsSync || helperNeedsSync {
             state = .needsSync
         } else {
             state = .inSync
@@ -563,6 +631,7 @@ public extension GuardService {
             clamshellInstalled: clamshellInstalled,
             watchdogNeedsSync: watchdogNeedsSync,
             clamshellNeedsSync: clamshellNeedsSync,
+            helperNeedsSync: helperNeedsSync,
             driftedArtifacts: drifted,
             permissionAnomalies: anomalies
         )
@@ -700,11 +769,13 @@ public extension GuardService {
 // MARK: - Internal Privileged Script Builders
 
 extension GuardService {
-    /// Builds shell lines to atomically resync installed MacGuard daemon scripts and plists
-    /// (`mktemp` + `install` + `mv -f`) using `GuardService.buildEnsureTraversableDirectoriesLines`
+    /// Builds shell lines to atomically resync installed MacGuard daemon scripts, plists,
+    /// and `/usr/local/libexec/macguard-helper` (`mktemp` + `install` + `mv -f`) using
+    /// `GuardService.buildEnsureTraversableDirectoriesLines`
     /// (`umask 022` -> symlink guard -> `mkdir -p` -> `chmod a+rX` -> `umask 077`).
     ///
     /// - Never touches `.webhook` or `.heartbeat` secret files or user policy `.conf`.
+    /// - Cleans up obsolete `/usr/local/libexec/macguard-clamshell.sh` when syncing clamshell.
     /// - Only runs `launchctl kickstart -k` for daemons that are currently loaded in `system`.
     /// - Emits `MACGUARD_DAEMON_SYNC=OK` when sync/repair executes, or `MACGUARD_DAEMON_SYNC=SKIPPED`.
     internal static func buildResyncInstalledDaemonsScriptLines(
@@ -712,8 +783,9 @@ extension GuardService {
         watchdogScriptSourcePath: String?,
         watchdogPlistSourcePath: String?,
         syncClamshell: Bool = false,
-        clamshellScriptSourcePath: String? = nil,
         clamshellPlistSourcePath: String? = nil,
+        syncHelper: Bool = false,
+        helperSourcePath: String? = nil,
         targetLogPath: String = GuardService.defaultLogPath,
         repairPermissionsOnly: Bool = false
     ) -> [String] {
@@ -721,10 +793,11 @@ extension GuardService {
             && (watchdogScriptSourcePath?.isEmpty == false)
             && (watchdogPlistSourcePath?.isEmpty == false)
         let shouldSyncClamshell = syncClamshell
-            && (clamshellScriptSourcePath?.isEmpty == false)
             && (clamshellPlistSourcePath?.isEmpty == false)
+        let shouldSyncHelper = (syncHelper || shouldSyncClamshell || shouldSyncWatchdog)
+            && (helperSourcePath?.isEmpty == false)
 
-        guard shouldSyncWatchdog || shouldSyncClamshell || repairPermissionsOnly else {
+        guard shouldSyncWatchdog || shouldSyncClamshell || shouldSyncHelper || repairPermissionsOnly else {
             return ["echo \"MACGUARD_DAEMON_SYNC=SKIPPED\""]
         }
 
@@ -737,6 +810,10 @@ extension GuardService {
             symlinkGuardDirectories: ["/usr/local/libexec", "/usr/local/etc"],
             repairDirectories: ["/usr/local", "/usr/local/libexec", "/usr/local/etc", logDirPath]
         ))
+
+        if shouldSyncHelper, let helperSrc = helperSourcePath {
+            lines.append(contentsOf: Self.buildInstallHelperLines(helperSourcePath: helperSrc))
+        }
 
         if shouldSyncWatchdog,
            let scriptSrc = watchdogScriptSourcePath,
@@ -762,41 +839,39 @@ extension GuardService {
             ])
         }
 
-        if shouldSyncClamshell,
-           let csScriptSrc = clamshellScriptSourcePath,
-           let csPlistSrc = clamshellPlistSourcePath
-        {
-            let quotedScriptSrc = Self.shellQuote(csScriptSrc)
+        if shouldSyncClamshell, let csPlistSrc = clamshellPlistSourcePath {
             let quotedPlistSrc = Self.shellQuote(csPlistSrc)
-            let quotedScriptDst = Self.shellQuote(Self.installedClamshellScriptPath)
             let quotedPlistDst = Self.shellQuote(Self.installedClamshellPlistPath)
-            let clamshellTarget = Self.shellQuote("system/\(Self.clamshellDaemonLabel)")
+            let quotedLegacyScriptDst = Self.shellQuote(Self.installedClamshellScriptPath)
 
             lines.append(contentsOf: [
-                "if [ ! -f \(quotedScriptSrc) ] || [ -L \(quotedScriptSrc) ]; then echo \"Invalid clamshell script source\" >&2; exit 1; fi",
                 "if [ ! -f \(quotedPlistSrc) ] || [ -L \(quotedPlistSrc) ]; then echo \"Invalid clamshell plist source\" >&2; exit 1; fi",
-                "for p in \(quotedScriptDst) \(quotedPlistDst); do if [ -L \"$p\" ]; then echo \"Refusing symlink target: $p\" >&2; exit 1; fi; done",
-                "tmp_cs_sh=\"$(mktemp /usr/local/libexec/.macguard-clamshell.sh.XXXXXX)\"",
-                "install -m 755 -o root -g wheel \(quotedScriptSrc) \"$tmp_cs_sh\" || { rm -f \"$tmp_cs_sh\"; exit 1; }",
-                "mv -f \"$tmp_cs_sh\" \(quotedScriptDst) || { rm -f \"$tmp_cs_sh\"; exit 1; }",
+                "if [ -L \(quotedPlistDst) ]; then echo \"Refusing symlink target: \(Self.installedClamshellPlistPath)\" >&2; exit 1; fi",
                 "tmp_cs_pl=\"$(mktemp /Library/LaunchDaemons/.io.github.macguard.clamshell.plist.XXXXXX)\"",
                 "install -m 644 -o root -g wheel \(quotedPlistSrc) \"$tmp_cs_pl\" || { rm -f \"$tmp_cs_pl\"; exit 1; }",
                 "mv -f \"$tmp_cs_pl\" \(quotedPlistDst) || { rm -f \"$tmp_cs_pl\"; exit 1; }",
-                "if /bin/launchctl print \(clamshellTarget) >/dev/null 2>&1; then /bin/launchctl kickstart -k \(clamshellTarget) >/dev/null 2>&1 || true; fi"
+                "rm -f \(quotedLegacyScriptDst)"
             ])
+        }
+
+        if shouldSyncClamshell || shouldSyncHelper {
+            let clamshellTarget = Self.shellQuote("system/\(Self.clamshellDaemonLabel)")
+            lines.append(
+                "if /bin/launchctl print \(clamshellTarget) >/dev/null 2>&1; then /bin/launchctl kickstart -k \(clamshellTarget) >/dev/null 2>&1 || true; fi"
+            )
         }
 
         if repairPermissionsOnly {
             let quotedWdScript = Self.shellQuote(Self.installedScriptPath)
+            let quotedHelper = Self.shellQuote(Self.installedHelperPath)
             let quotedWdPlist = Self.shellQuote(Self.installedPlistPath)
             let quotedWdConf = Self.shellQuote(Self.installedConfigPath)
-            let quotedCsScript = Self.shellQuote(Self.installedClamshellScriptPath)
             let quotedCsPlist = Self.shellQuote(Self.installedClamshellPlistPath)
             let quotedWebhook = Self.shellQuote(Self.installedWebhookPath)
             let quotedHeartbeat = Self.shellQuote(Self.installedHeartbeatPath)
             lines.append(contentsOf: [
                 "for d in '/usr/local/libexec' '/usr/local/etc'; do if [ -d \"$d\" ] && [ ! -L \"$d\" ]; then chmod o-w \"$d\"; fi; done",
-                "for p in \(quotedWdScript) \(quotedCsScript); do if [ -f \"$p\" ] && [ ! -L \"$p\" ]; then chown root:wheel \"$p\" && chmod 755 \"$p\"; fi; done",
+                "for p in \(quotedWdScript) \(quotedHelper); do if [ -f \"$p\" ] && [ ! -L \"$p\" ]; then chown root:wheel \"$p\" && chmod 755 \"$p\"; fi; done",
                 "for p in \(quotedWdPlist) \(quotedWdConf) \(quotedCsPlist); do if [ -f \"$p\" ] && [ ! -L \"$p\" ]; then chown root:wheel \"$p\" && chmod 644 \"$p\"; fi; done",
                 "for p in \(quotedWebhook) \(quotedHeartbeat); do if [ -f \"$p\" ] && [ ! -L \"$p\" ]; then chown root:wheel \"$p\" && chmod 600 \"$p\"; fi; done"
             ])
@@ -811,8 +886,9 @@ extension GuardService {
         watchdogScriptSourcePath: String?,
         watchdogPlistSourcePath: String?,
         syncClamshell: Bool = false,
-        clamshellScriptSourcePath: String? = nil,
         clamshellPlistSourcePath: String? = nil,
+        syncHelper: Bool = false,
+        helperSourcePath: String? = nil,
         targetLogPath: String = GuardService.defaultLogPath,
         repairPermissionsOnly: Bool = false
     ) -> String {
@@ -822,8 +898,9 @@ extension GuardService {
             watchdogScriptSourcePath: watchdogScriptSourcePath,
             watchdogPlistSourcePath: watchdogPlistSourcePath,
             syncClamshell: syncClamshell,
-            clamshellScriptSourcePath: clamshellScriptSourcePath,
             clamshellPlistSourcePath: clamshellPlistSourcePath,
+            syncHelper: syncHelper,
+            helperSourcePath: helperSourcePath,
             targetLogPath: targetLogPath,
             repairPermissionsOnly: repairPermissionsOnly
         ))

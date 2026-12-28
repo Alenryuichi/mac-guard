@@ -246,7 +246,9 @@ extension GuardService {
 
             if !settings.enabled || trimmedURL.isEmpty {
                 let script = Self.buildClearHeartbeatScript()
-                return try Self.runHeartbeatPrivilegedShellScript(script)
+                let output = try Self.runHeartbeatPrivilegedShellScript(script)
+                self.invalidateHostCaches()
+                return output
             }
 
             let validURL = try HeartbeatNotifier.validateURL(settings.url)
@@ -276,7 +278,9 @@ extension GuardService {
             }
 
             let script = Self.buildSaveHeartbeatScript(stagingFilePath: stagingFile.path)
-            return try Self.runHeartbeatPrivilegedShellScript(script)
+            let output = try Self.runHeartbeatPrivilegedShellScript(script)
+            self.invalidateHostCaches()
+            return output
         }
     }
 

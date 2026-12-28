@@ -15,8 +15,8 @@ MacGuard never runs its UI as `root`. Operations are split strictly into two tie
 
 | Tier | Operations | Mechanism |
 | --- | --- | --- |
-| **Standard User (No Admin)** | CPU/RAM/Swap/Network/Disk/Battery telemetry, Uptime, Thermal state, Keep Awake (`IOPMAssertion`), Runaway CPU/stuck/`phys_footprint` high-memory detection, ending current-user processes, read-only POSIX/SHA-256 artifact audit, read-only SSH/Screen Sharing & OS security posture audit, bundled `macguard-cli` (`status` / `doctor`), reading logs, UI preferences | Native Mach / Darwin `proc_pid_rusage` / `sysctl` / `IOKit` / `lstat` / `Foundation` APIs |
-| **Explicit Administrator Approval** | Installing/updating/resyncing/uninstalling LaunchDaemon, saving watchdog policy or Webhook/Heartbeat `0600` secrets, toggling/erasing Spotlight (`mdutil`), thinning APFS local snapshots (`tmutil`), applying AC-only 24×7 `pmset -c` power hardening, enabling Closed-Display Mode | Native macOS authorization prompt per user-initiated action |
+| **Standard User (No Admin)** | CPU/RAM/Swap/Network/Disk/Battery telemetry (`statfs(2)` / Mach / IOKit), Uptime, Thermal state, Keep Awake (`IOPMAssertion` + `IOPSNotificationCreateRunLoopSource`), Runaway CPU/stuck/`phys_footprint` high-memory detection, ending current-user processes, read-only POSIX/SHA-256 artifact audit, read-only SSH/Screen Sharing & OS security posture audit, bundled `macguard-cli` (`status` / `doctor`), reading `/var/run/macguard-watchdog/state.json` & logs, UI preferences | Native Mach / Darwin `libproc` / `statfs(2)` / `sysctl` / `IOKit` / `lstat` / `Foundation` APIs |
+| **Explicit Administrator Approval** | Installing/updating/resyncing/uninstalling LaunchDaemons and root-owned `/usr/local/libexec/macguard-helper` (`0755 root:wheel`), saving watchdog policy or Webhook/Heartbeat `0600` secrets, toggling/erasing Spotlight (`mdutil`), thinning APFS local snapshots (`tmutil`), applying AC-only 24×7 `pmset -c` power hardening, enabling Closed-Display Mode | Native macOS authorization prompt per user-initiated action |
 
 ### Key Safety Guarantees
 
@@ -28,6 +28,7 @@ MacGuard never runs its UI as `root`. Operations are split strictly into two tie
   - Saved credentials are written exclusively to `/usr/local/etc/macguard-watchdog.webhook` and `/usr/local/etc/macguard-watchdog.heartbeat` owned by `root:wheel` with mode `0600`.
   - Background curl delivery passes secret URLs via a private file descriptor (`/dev/fd/3`) rather than command-line arguments so tokens are never exposed in `ps`.
 - **Read-only remote reachability & security posture audits**: MacGuard inspects Remote Login (SSH), Screen Sharing (VNC), SIP, Gatekeeper, and Application Firewall strictly via local macOS system tools (`launchctl print`, `csrutil`, `spctl`, `socketfilterfw`) without probing network ports or mutating sharing/security settings.
+- **Root helper isolation (zero local privilege escalation)**: Root LaunchDaemons never execute binaries inside `/Applications/MacGuard.app`. Instead, MacGuard atomically installs an immutable copy of the headless binary to `/usr/local/libexec/macguard-helper` (`0755 root:wheel`, symlink-refused) and audits its SHA-256 hash. Its internal root subcommands (`clamshell-guard`, `sample-daemons`) enforce `geteuid() == 0` immediately and refuse non-root execution with exit code `4`.
 - **Zero third-party dependencies**: No external Swift packages, analytics SDKs, crash reporters, or background update telemetry.
 
 ## System Files Created or Modified
@@ -36,13 +37,14 @@ When you install the optional background LaunchDaemon or enable Closed-Display M
 
 - `/Library/LaunchDaemons/io.github.macguard.watchdog.plist`
 - `/usr/local/libexec/macguard-watchdog.sh`
+- `/usr/local/libexec/macguard-helper` (`0755 root:wheel`, headless native `libproc`/IOKit helper backing `sample-daemons` and event-driven `clamshell-guard`)
 - `/usr/local/etc/macguard-watchdog.conf`
 - `/usr/local/etc/macguard-watchdog.webhook` (`0600`, only if Webhook alerts are configured)
 - `/usr/local/etc/macguard-watchdog.heartbeat` (`0600`, only if Dead-Man's Switch Heartbeat is configured)
 - `/var/log/macguard-watchdog.log`
-- `/var/run/macguard-watchdog/` (ephemeral runtime state: cooldown timestamps and boot notification marker)
-- `/Library/LaunchDaemons/io.github.macguard.clamshell.plist` (on-demand safety guard, only present while Closed-Display Mode is enabled)
-- `/usr/local/libexec/macguard-clamshell.sh` (only present while Closed-Display Mode is enabled)
+- `/var/run/macguard-watchdog/` (ephemeral runtime state: `0644` atomic `state.json` daemon metrics snapshot, cooldown timestamps, and boot notification marker)
+- `/Library/LaunchDaemons/io.github.macguard.clamshell.plist` (zero-polling event-driven safety guard invoking `/usr/local/libexec/macguard-helper clamshell-guard`, only present while Closed-Display Mode is enabled)
+- `/usr/local/libexec/macguard-clamshell.sh` (legacy pre-v1.2 polling script, automatically removed on upgrade, Closed-Display toggle, or uninstall)
 - `/usr/local/bin/macguard` (optional user-created symlink to `/Applications/MacGuard.app/Contents/MacOS/macguard-cli`; removed during uninstall only if it points into `/Applications/MacGuard.app/`)
 
 User UI preferences are stored in standard macOS `UserDefaults` under the bundle identifier `io.github.macguard.app`.
@@ -58,11 +60,13 @@ sudo launchctl bootout system/io.github.macguard.watchdog 2>/dev/null || true
 sudo rm -f \
   /Library/LaunchDaemons/io.github.macguard.clamshell.plist \
   /usr/local/libexec/macguard-clamshell.sh \
+  /usr/local/libexec/macguard-helper \
   /Library/LaunchDaemons/io.github.macguard.watchdog.plist \
   /usr/local/libexec/macguard-watchdog.sh \
   /usr/local/etc/macguard-watchdog.conf \
   /usr/local/etc/macguard-watchdog.webhook \
   /usr/local/etc/macguard-watchdog.heartbeat \
+  /var/run/macguard-watchdog/state.json \
   /var/log/macguard-watchdog.log \
   /var/log/macguard-clamshell.stdout.log \
   /var/log/macguard-clamshell.stderr.log

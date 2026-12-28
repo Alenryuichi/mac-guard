@@ -293,14 +293,14 @@ final class HostDiagnosticsTests: XCTestCase {
     // MARK: - Semver Version & Offline Schema Subcommand
 
     func testVersionReportAndSemver() throws {
-        XCTAssertEqual(HostDiagnostics.cliVersion, "1.1.0")
-        XCTAssertEqual(HostDiagnostics.cliVersionText, "MacGuard CLI 1.1.0")
+        XCTAssertEqual(HostDiagnostics.cliVersion, "1.2.0")
+        XCTAssertEqual(HostDiagnostics.cliVersionText, "MacGuard CLI 1.2.0")
 
         let versionReport = HostDiagnostics.buildVersionReport()
         XCTAssertTrue(versionReport.ok)
         XCTAssertEqual(versionReport.schemaVersion, 1)
         XCTAssertEqual(versionReport.command, "version")
-        XCTAssertEqual(versionReport.cliVersion, "1.1.0")
+        XCTAssertEqual(versionReport.cliVersion, "1.2.0")
 
         let compact = try HostDiagnostics.encodeJSON(versionReport)
         XCTAssertFalse(compact.contains("\n"))
@@ -310,7 +310,7 @@ final class HostDiagnosticsTests: XCTestCase {
         let projected = try HostDiagnostics.encodeJSON(versionReport, fields: ["cliVersion", "schemaVersion"])
         let projectedObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(projected.utf8)) as? [String: Any])
         XCTAssertEqual(Set(projectedObj.keys), Set(["cliVersion", "schemaVersion"]))
-        XCTAssertEqual(projectedObj["cliVersion"] as? String, "1.1.0")
+        XCTAssertEqual(projectedObj["cliVersion"] as? String, "1.2.0")
     }
 
     func testSchemaReportAndSingleSourceOfTruthFields() throws {
@@ -318,7 +318,7 @@ final class HostDiagnosticsTests: XCTestCase {
         XCTAssertTrue(fullSchema.ok)
         XCTAssertEqual(fullSchema.schemaVersion, 1)
         XCTAssertEqual(fullSchema.command, "schema")
-        XCTAssertEqual(fullSchema.cliVersion, "1.1.0")
+        XCTAssertEqual(fullSchema.cliVersion, "1.2.0")
         XCTAssertEqual(fullSchema.commands.map(\.name), ["status", "doctor", "version", "schema"])
 
         for spec in fullSchema.commands {
@@ -413,7 +413,7 @@ final class HostDiagnosticsTests: XCTestCase {
         XCTAssertTrue(report.ok)
         XCTAssertEqual(report.schemaVersion, 1)
         XCTAssertEqual(report.command, "status")
-        XCTAssertEqual(report.cliVersion, "1.1.0")
+        XCTAssertEqual(report.cliVersion, "1.2.0")
         XCTAssertEqual(report.hostname, "studio-host")
         XCTAssertEqual(report.overallHealth, .healthy)
         XCTAssertEqual(report.exitCode, 0)
@@ -623,7 +623,7 @@ final class HostDiagnosticsTests: XCTestCase {
         // FileVault is strictly informational (.info) and must never degrade health or passed/total.
         XCTAssertTrue(report.ok)
         XCTAssertEqual(report.command, "doctor")
-        XCTAssertEqual(report.cliVersion, "1.1.0")
+        XCTAssertEqual(report.cliVersion, "1.2.0")
         XCTAssertEqual(report.overallHealth, .healthy)
         XCTAssertEqual(report.exitCode, 0)
         XCTAssertTrue(report.warnings.isEmpty)
@@ -887,5 +887,16 @@ final class HostDiagnosticsTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(metrics.cpuPercent, 0)
         XCTAssertLessThanOrEqual(metrics.cpuPercent, 100)
         XCTAssertGreaterThan(metrics.rootDisk.totalGB, 0)
+    }
+
+    func testInspectDaemonArtifactsIncludesMacGuardHelperInsteadOfLegacyClamshellScript() {
+        let artifacts = HostDiagnostics.inspectDaemonArtifacts()
+        let ids = artifacts.map(\.id)
+        XCTAssertTrue(ids.contains("macguard_helper"))
+        XCTAssertFalse(ids.contains("clamshell_script"))
+        XCTAssertEqual(
+            artifacts.first(where: { $0.id == "macguard_helper" })?.path,
+            GuardService.installedHelperPath
+        )
     }
 }
