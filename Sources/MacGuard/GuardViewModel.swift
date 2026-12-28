@@ -512,6 +512,111 @@ public final class GuardViewModel: ObservableObject {
         }
     }
 
+    /// Applies all pending actionable 24/7 host readiness items (AC power, Watchdog,
+    /// Auto macOS Update Reboots, and Launch at Login) in a single user action & single admin prompt.
+    public func applyAllHost24x7Settings() async {
+        guard !self.isBusy, self.hasLoadedGuardStatus else { return }
+        let l10n = self.l10n
+        let snapshot = self.guardStatus
+        let power = snapshot.hostPower
+
+        let needACPower = !power.isACPowerOptimizedFor24x7
+        let includeAutoRestart = (power.autoRestartOnPowerLoss != nil)
+        let needDaemon = !snapshot.daemonInstalled
+            || !snapshot.daemonLoaded
+            || snapshot.daemonNeedsUpdate
+            || snapshot.legacyDaemonDetected
+        let needDisableAutoUpdate = (power.autoOSUpdateRestart == true)
+        let needLoginItem = !self.launchAtLogin
+
+        guard needACPower || needDaemon || needDisableAutoUpdate || needLoginItem else {
+            return
+        }
+
+        // If only Login Item is missing, register directly without requesting admin privileges.
+        if !needACPower && !needDaemon && !needDisableAutoUpdate && needLoginItem {
+            self.toggleLaunchAtLogin(true)
+            return
+        }
+
+        self.isBusy = true
+        self.busyMessage = l10n.busyApplyingAllHostSettings
+
+        var configToApply: GuardConfig? = nil
+        if needDaemon {
+            var updated = self.editingConfig
+            updated.language = self.effectiveDaemonLanguage
+            configToApply = updated
+        }
+
+        var pendingBanner: (text: String, isError: Bool, duration: Int)?
+        var shouldOpenSoftwareUpdate = false
+        var shouldOpenLoginItems = false
+        var shouldRefresh = false
+
+        do {
+            let result = try await GuardService.shared.applyAllHost24x7Readiness(
+                applyACPower: needACPower,
+                includeAutoRestart: includeAutoRestart,
+                installDaemon: needDaemon,
+                config: configToApply,
+                disableAutoUpdate: needDisableAutoUpdate
+            )
+            shouldRefresh = true
+
+            var loginItemNeedsApproval = false
+            var loginItemError: String? = nil
+            if needLoginItem {
+                do {
+                    try SMAppService.mainApp.register()
+                    let status = SMAppService.mainApp.status
+                    self.launchAtLogin = (status == .enabled)
+                    if status == .requiresApproval {
+                        loginItemNeedsApproval = true
+                        shouldOpenLoginItems = true
+                    } else if status != .enabled {
+                        loginItemError = l10n.launchAtLoginNeedsInstall
+                    }
+                } catch {
+                    self.launchAtLogin = Self.readLaunchAtLoginState()
+                    loginItemError = l10n.launchAtLoginFailed(error.localizedDescription)
+                }
+            }
+
+            if result.autoUpdateNeedsManualFallback {
+                shouldOpenSoftwareUpdate = true
+                pendingBanner = (text: l10n.applyAllAutoUpdateFallbackBanner, isError: true, duration: 9)
+            } else if loginItemNeedsApproval {
+                pendingBanner = (text: l10n.applyAllLoginApprovalBanner, isError: true, duration: 7)
+            } else if let loginItemError {
+                pendingBanner = (text: loginItemError, isError: true, duration: 6)
+            } else {
+                pendingBanner = (text: l10n.successAppliedAllHostSettings, isError: false, duration: 4)
+            }
+        } catch GuardActionError.cancelled {
+            pendingBanner = nil
+        } catch let error as GuardActionError {
+            pendingBanner = (text: error.localizedDescription, isError: true, duration: 6)
+        } catch {
+            pendingBanner = (text: error.localizedDescription, isError: true, duration: 6)
+        }
+
+        self.isBusy = false
+        self.busyMessage = nil
+
+        if let pendingBanner {
+            self.showBanner(pendingBanner.text, isError: pendingBanner.isError, durationSeconds: pendingBanner.duration)
+        }
+        if shouldOpenSoftwareUpdate {
+            self.openSoftwareUpdateSettings()
+        } else if shouldOpenLoginItems {
+            SMAppService.openSystemSettingsLoginItems()
+        }
+        if shouldRefresh {
+            await self.refreshGuardNow(full: true)
+        }
+    }
+
     public func thinAPFSSnapshots() async {
         let l10n = self.l10n
         await self.performAction(
@@ -752,6 +857,42 @@ public final class GuardViewModel: ObservableObject {
         }
     }
 
+    public func disableAutoOSUpdateRestart() async {
+        guard !self.isBusy else { return }
+        let l10n = self.l10n
+        self.isBusy = true
+        self.busyMessage = l10n.busyDisablingAutoUpdate
+
+        var pendingBanner: (text: String, isError: Bool, duration: Int)?
+        var shouldOpenSettings = false
+        var shouldRefresh = false
+
+        do {
+            _ = try await GuardService.shared.setAutoOSUpdateRestart(enabled: false)
+            pendingBanner = (text: l10n.successDisabledAutoUpdate, isError: false, duration: 4)
+            shouldRefresh = true
+        } catch GuardActionError.cancelled {
+            pendingBanner = nil
+        } catch {
+            pendingBanner = (text: l10n.autoUpdateManualFallbackGuide, isError: true, duration: 9)
+            shouldOpenSettings = true
+            shouldRefresh = true
+        }
+
+        self.isBusy = false
+        self.busyMessage = nil
+
+        if let pendingBanner {
+            self.showBanner(pendingBanner.text, isError: pendingBanner.isError, durationSeconds: pendingBanner.duration)
+        }
+        if shouldOpenSettings {
+            self.openSoftwareUpdateSettings()
+        }
+        if shouldRefresh {
+            await self.refreshGuardNow(full: true)
+        }
+    }
+
     public func openLogFile() {
         let opened = GuardService.shared.openLogFile(logPath: self.guardStatus.config.logFile)
         if !opened {
@@ -842,9 +983,9 @@ public final class GuardViewModel: ObservableObject {
         return shouldRefresh
     }
 
-    private func showBanner(_ text: String, isError: Bool) {
+    private func showBanner(_ text: String, isError: Bool, durationSeconds: Int? = nil) {
         self.bannerMessage = (text: text, isError: isError)
-        let delaySeconds = isError ? 6 : 4
+        let delaySeconds = durationSeconds ?? (isError ? 6 : 4)
         let dismissTask = Task { [weak self] in
             do {
                 try await Task.sleep(for: .seconds(delaySeconds))

@@ -264,6 +264,183 @@ public final class GuardService: @unchecked Sendable {
 
     // MARK: - Privileged & Management Actions
 
+    internal static func buildEnsureTraversableDirectoriesLines(
+        directories: [String],
+        symlinkGuardDirectories: [String],
+        repairDirectories: [String]
+    ) -> [String] {
+        var uniqueCreateDirs: [String] = []
+        for dir in directories where !dir.isEmpty && !uniqueCreateDirs.contains(dir) {
+            uniqueCreateDirs.append(dir)
+        }
+        var uniqueGuardDirs: [String] = []
+        for dir in symlinkGuardDirectories where !dir.isEmpty && !uniqueGuardDirs.contains(dir) {
+            uniqueGuardDirs.append(dir)
+        }
+        var uniqueRepairDirs: [String] = []
+        for dir in repairDirectories where !dir.isEmpty && dir != "/" && !uniqueRepairDirs.contains(dir) {
+            uniqueRepairDirs.append(dir)
+        }
+
+        // Create/repair shared system directories under umask 022 so non-root MacGuard.app
+        // can stat installed script/config/webhook paths, then switch to umask 077 before
+        // creating temporary staging files or secret credentials.
+        var lines: [String] = ["umask 022"]
+        if !uniqueGuardDirs.isEmpty {
+            let quotedGuards = uniqueGuardDirs.map(Self.shellQuote).joined(separator: " ")
+            lines.append("for d in \(quotedGuards); do if [ -L \"$d\" ]; then echo \"Refusing symlink directory: $d\" >&2; exit 1; fi; done")
+        }
+        if !uniqueCreateDirs.isEmpty {
+            let quotedCreates = uniqueCreateDirs.map(Self.shellQuote).joined(separator: " ")
+            lines.append("mkdir -p \(quotedCreates)")
+        }
+        if !uniqueRepairDirs.isEmpty {
+            let quotedRepairs = uniqueRepairDirs.map(Self.shellQuote).joined(separator: " ")
+            lines.append("for d in \(quotedRepairs); do if [ -d \"$d\" ] && [ ! -L \"$d\" ]; then chmod a+rX \"$d\"; fi; done")
+        }
+        lines.append("umask 077")
+        return lines
+    }
+
+    internal static func buildInstallDaemonScriptLines(
+        scriptSourcePath: String,
+        plistSourcePath: String,
+        defaultConfigContent: String,
+        overwriteExistingConfig: Bool,
+        targetLogPath: String,
+        runNow: Bool,
+        language: String
+    ) -> [String] {
+        let logDirPath = URL(fileURLWithPath: targetLogPath).deletingLastPathComponent().path
+        let serviceTarget = "system/\(Self.daemonLabel)"
+        let legacyServiceTarget = "system/\(Self.legacyDaemonLabel)"
+        let quotedConfDst = Self.shellQuote(Self.installedConfigPath)
+        let quotedScriptDst = Self.shellQuote(Self.installedScriptPath)
+        let quotedPlistDst = Self.shellQuote(Self.installedPlistPath)
+        let quotedLogPath = Self.shellQuote(targetLogPath)
+        let heredocMarker = "MACGUARD_CONF_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+
+        var lines: [String] = [
+            // Cleanly retire any pre-v1.0 legacy daemon before bootstrapping io.github.macguard.watchdog.
+            "/bin/launchctl bootout \(Self.shellQuote(legacyServiceTarget)) 2>/dev/null || true",
+            "/bin/launchctl disable \(Self.shellQuote(legacyServiceTarget)) 2>/dev/null || true",
+            "rm -f \(Self.shellQuote(Self.legacyPlistPath)) \(Self.shellQuote(Self.legacyScriptPath))",
+            "rm -rf /var/run/mac-daemon-watchdog /var/tmp/mac-daemon-watchdog",
+            "/bin/launchctl bootout \(Self.shellQuote(serviceTarget)) 2>/dev/null || true"
+        ]
+
+        lines.append(contentsOf: Self.buildEnsureTraversableDirectoriesLines(
+            directories: ["/usr/local/libexec", "/usr/local/etc", "/Library/LaunchDaemons", logDirPath],
+            symlinkGuardDirectories: ["/usr/local/libexec", "/usr/local/etc"],
+            repairDirectories: ["/usr/local", "/usr/local/libexec", "/usr/local/etc", logDirPath]
+        ))
+
+        lines.append(contentsOf: [
+            "for p in \(quotedScriptDst) \(quotedConfDst) \(quotedPlistDst) \(quotedLogPath); do if [ -L \"$p\" ]; then echo \"Refusing symlink target: $p\" >&2; exit 1; fi; done",
+            "install -m 755 -o root -g wheel \(Self.shellQuote(scriptSourcePath)) \(quotedScriptDst)"
+        ])
+
+        let writeConfigSnippet = """
+        tmp_conf="$(mktemp /usr/local/etc/.macguard-watchdog.XXXXXX)"
+        cat <<'\(heredocMarker)' > "$tmp_conf"
+        \(defaultConfigContent)\(heredocMarker)
+        chown root:wheel "$tmp_conf" && chmod 644 "$tmp_conf"
+        mv -f "$tmp_conf" \(quotedConfDst)
+        """
+
+        if overwriteExistingConfig {
+            lines.append(writeConfigSnippet)
+        } else {
+            lines.append(
+                "if [ ! -f \(quotedConfDst) ]; then\n\(writeConfigSnippet)\nelse\nchown root:wheel \(quotedConfDst) && chmod 644 \(quotedConfDst)\nfi"
+            )
+        }
+
+        lines.append(
+            "install -m 644 -o root -g wheel \(Self.shellQuote(plistSourcePath)) \(quotedPlistDst)"
+        )
+        lines.append(
+            "touch \(quotedLogPath) && chown root:wheel \(quotedLogPath) && chmod 644 \(quotedLogPath)"
+        )
+
+        // Execute --now BEFORE bootstrapping launchd to prevent RunAtLoad from racing on run.lock.
+        if runNow {
+            let langArg = GuardConfig.sanitizedLanguage(language)
+            lines.append("/bin/bash \(quotedScriptDst) --now --lang \(langArg)")
+        }
+
+        lines.append("/bin/launchctl bootout \(Self.shellQuote(serviceTarget)) 2>/dev/null || true")
+        // Enable BEFORE bootstrap so re-installing after uninstall (which calls disable) always succeeds.
+        lines.append("/bin/launchctl enable \(Self.shellQuote(serviceTarget))")
+        lines.append("/bin/launchctl bootstrap system \(quotedPlistDst)")
+
+        return lines
+    }
+
+    internal static func buildInstallDaemonScript(
+        scriptSourcePath: String,
+        plistSourcePath: String,
+        defaultConfigContent: String,
+        overwriteExistingConfig: Bool,
+        targetLogPath: String,
+        runNow: Bool,
+        language: String
+    ) -> String {
+        var lines = ["set -e"]
+        lines.append(contentsOf: Self.buildInstallDaemonScriptLines(
+            scriptSourcePath: scriptSourcePath,
+            plistSourcePath: plistSourcePath,
+            defaultConfigContent: defaultConfigContent,
+            overwriteExistingConfig: overwriteExistingConfig,
+            targetLogPath: targetLogPath,
+            runNow: runNow,
+            language: language
+        ))
+        return lines.joined(separator: "\n")
+    }
+
+    internal static func buildSaveConfigScript(serializedConfig: String) -> String {
+        let quotedConfDst = Self.shellQuote(Self.installedConfigPath)
+        let heredocMarker = "MACGUARD_CONF_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
+
+        var lines: [String] = ["set -e"]
+        lines.append(contentsOf: Self.buildEnsureTraversableDirectoriesLines(
+            directories: ["/usr/local/etc"],
+            symlinkGuardDirectories: ["/usr/local/etc"],
+            repairDirectories: ["/usr/local", "/usr/local/etc"]
+        ))
+        lines.append(contentsOf: [
+            "if [ -L \(quotedConfDst) ]; then echo \"Refusing symlink target: \(Self.installedConfigPath)\" >&2; exit 1; fi",
+            "tmp_conf=\"$(mktemp /usr/local/etc/.macguard-watchdog.XXXXXX)\"",
+            "cat <<'\(heredocMarker)' > \"$tmp_conf\"\n\(serializedConfig)\(heredocMarker)",
+            "chown root:wheel \"$tmp_conf\" && chmod 644 \"$tmp_conf\"",
+            "mv -f \"$tmp_conf\" \(quotedConfDst)"
+        ])
+        return lines.joined(separator: "\n")
+    }
+
+    internal static func buildSaveWebhookScript(stagingFilePath: String) -> String {
+        let quotedSrc = Self.shellQuote(stagingFilePath)
+        let quotedWebhookDst = Self.shellQuote(Self.installedWebhookPath)
+
+        var lines: [String] = ["set -e"]
+        lines.append(contentsOf: Self.buildEnsureTraversableDirectoriesLines(
+            directories: ["/usr/local/etc"],
+            symlinkGuardDirectories: ["/usr/local/etc"],
+            repairDirectories: ["/usr/local", "/usr/local/etc"]
+        ))
+        lines.append(contentsOf: [
+            "if [ ! -f \(quotedSrc) ] || [ -L \(quotedSrc) ]; then echo \"Invalid staging webhook file\" >&2; exit 1; fi",
+            "if [ -L \(quotedWebhookDst) ]; then echo \"Refusing symlink target: \(Self.installedWebhookPath)\" >&2; exit 1; fi",
+            "tmp_wh=\"$(mktemp /usr/local/etc/.macguard-watchdog-webhook.XXXXXX)\"",
+            "trap 'rm -f \"$tmp_wh\"' EXIT",
+            "install -m 600 -o root -g wheel \(quotedSrc) \"$tmp_wh\"",
+            "mv -f \"$tmp_wh\" \(quotedWebhookDst)",
+            "trap - EXIT"
+        ])
+        return lines.joined(separator: "\n")
+    }
+
     public func installOrUpdateDaemon(config: GuardConfig? = nil, runNow: Bool = true) async throws -> String {
         try await self.runOffMain {
             let scriptURL = try self.requireBundledResource(filename: Self.scriptResourceName)
@@ -277,68 +454,18 @@ public final class GuardService: @unchecked Sendable {
                 defaultConfigContent = (try? String(contentsOf: defaultConfigURL, encoding: .utf8))
                     ?? (GuardConfig.defaults.serialize() + "\n")
             }
-            let overwriteExistingConfig = (config != nil)
 
             let targetLogPath = GuardConfig.sanitizedLogFilePath(config?.logFile ?? Self.defaultLogPath)
-            let logDirPath = URL(fileURLWithPath: targetLogPath).deletingLastPathComponent().path
-            let serviceTarget = "system/\(Self.daemonLabel)"
-            let legacyServiceTarget = "system/\(Self.legacyDaemonLabel)"
-            let quotedConfDst = Self.shellQuote(Self.installedConfigPath)
-            let quotedScriptDst = Self.shellQuote(Self.installedScriptPath)
-            let quotedPlistDst = Self.shellQuote(Self.installedPlistPath)
-            let quotedLogPath = Self.shellQuote(targetLogPath)
-            let heredocMarker = "MACGUARD_CONF_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
-
-            var lines: [String] = [
-                "set -e",
-                "umask 077",
-                // Cleanly retire any pre-v1.0 legacy daemon before bootstrapping io.github.macguard.watchdog.
-                "/bin/launchctl bootout \(Self.shellQuote(legacyServiceTarget)) 2>/dev/null || true",
-                "/bin/launchctl disable \(Self.shellQuote(legacyServiceTarget)) 2>/dev/null || true",
-                "rm -f \(Self.shellQuote(Self.legacyPlistPath)) \(Self.shellQuote(Self.legacyScriptPath))",
-                "rm -rf /var/run/mac-daemon-watchdog /var/tmp/mac-daemon-watchdog",
-                "/bin/launchctl bootout \(Self.shellQuote(serviceTarget)) 2>/dev/null || true",
-                "mkdir -p /usr/local/libexec /usr/local/etc /Library/LaunchDaemons \(Self.shellQuote(logDirPath))",
-                "for p in \(quotedScriptDst) \(quotedConfDst) \(quotedPlistDst) \(quotedLogPath); do if [ -L \"$p\" ]; then echo \"Refusing symlink target: $p\" >&2; exit 1; fi; done",
-                "install -m 755 -o root -g wheel \(Self.shellQuote(scriptURL.path)) \(quotedScriptDst)"
-            ]
-
-            let writeConfigSnippet = """
-            tmp_conf="$(mktemp /usr/local/etc/.macguard-watchdog.XXXXXX)"
-            cat <<'\(heredocMarker)' > "$tmp_conf"
-            \(defaultConfigContent)\(heredocMarker)
-            chown root:wheel "$tmp_conf" && chmod 644 "$tmp_conf"
-            mv -f "$tmp_conf" \(quotedConfDst)
-            """
-
-            if overwriteExistingConfig {
-                lines.append(writeConfigSnippet)
-            } else {
-                lines.append(
-                    "if [ ! -f \(quotedConfDst) ]; then\n\(writeConfigSnippet)\nelse\nchown root:wheel \(quotedConfDst) && chmod 644 \(quotedConfDst)\nfi"
-                )
-            }
-
-            lines.append(
-                "install -m 644 -o root -g wheel \(Self.shellQuote(plistURL.path)) \(quotedPlistDst)"
+            let script = Self.buildInstallDaemonScript(
+                scriptSourcePath: scriptURL.path,
+                plistSourcePath: plistURL.path,
+                defaultConfigContent: defaultConfigContent,
+                overwriteExistingConfig: (config != nil),
+                targetLogPath: targetLogPath,
+                runNow: runNow,
+                language: config?.language ?? "en"
             )
-            lines.append(
-                "touch \(quotedLogPath) && chown root:wheel \(quotedLogPath) && chmod 644 \(quotedLogPath)"
-            )
-
-            // Execute --now BEFORE bootstrapping launchd to prevent RunAtLoad from racing on run.lock.
-            if runNow {
-                let langArg = GuardConfig.sanitizedLanguage(config?.language ?? "en")
-                lines.append("/bin/bash \(quotedScriptDst) --now --lang \(langArg)")
-            }
-
-            lines.append("/bin/launchctl bootout \(Self.shellQuote(serviceTarget)) 2>/dev/null || true")
-            // Enable BEFORE bootstrap so re-installing after uninstall (which calls disable) always succeeds.
-            lines.append("/bin/launchctl enable \(Self.shellQuote(serviceTarget))")
-            lines.append("/bin/launchctl bootstrap system \(quotedPlistDst)")
-
-            let output = try self.runPrivilegedShellScript(lines.joined(separator: "\n"))
-            return output
+            return try self.runPrivilegedShellScript(script)
         }
     }
 
@@ -367,23 +494,8 @@ public final class GuardService: @unchecked Sendable {
 
     public func saveConfig(_ config: GuardConfig) async throws -> String {
         try await self.runOffMain {
-            let serialized = config.serialize() + "\n"
-            let quotedConfDst = Self.shellQuote(Self.installedConfigPath)
-            let heredocMarker = "MACGUARD_CONF_\(UUID().uuidString.replacingOccurrences(of: "-", with: ""))"
-
-            let lines: [String] = [
-                "set -e",
-                "umask 077",
-                "mkdir -p /usr/local/etc",
-                "if [ -L \(quotedConfDst) ]; then echo \"Refusing symlink target: \(Self.installedConfigPath)\" >&2; exit 1; fi",
-                "tmp_conf=\"$(mktemp /usr/local/etc/.macguard-watchdog.XXXXXX)\"",
-                "cat <<'\(heredocMarker)' > \"$tmp_conf\"\n\(serialized)\(heredocMarker)",
-                "chown root:wheel \"$tmp_conf\" && chmod 644 \"$tmp_conf\"",
-                "mv -f \"$tmp_conf\" \(quotedConfDst)"
-            ]
-
-            let output = try self.runPrivilegedShellScript(lines.joined(separator: "\n"))
-            return output
+            let script = Self.buildSaveConfigScript(serializedConfig: config.serialize() + "\n")
+            return try self.runPrivilegedShellScript(script)
         }
     }
 
@@ -486,6 +598,153 @@ public final class GuardService: @unchecked Sendable {
         }
     }
 
+    internal static func buildSetAutoOSUpdateRestartScript(enabled: Bool) -> String {
+        let boolArg = enabled ? "true" : "false"
+        let expectedPattern = enabled ? "1|true|TRUE|yes|YES" : "0|false|FALSE|no|NO"
+        return [
+            "set -e",
+            "managed=\"$(/usr/bin/defaults read '/Library/Managed Preferences/com.apple.SoftwareUpdate' AutomaticallyInstallMacOSUpdates 2>/dev/null || true)\"",
+            "if [ -n \"$managed\" ]; then case \"$managed\" in \(expectedPattern)) ;; *) echo \"Managed by MDM profile\" >&2; exit 1 ;; esac; fi",
+            "/usr/bin/defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates -bool \(boolArg)",
+            "actual=\"$(/usr/bin/defaults read /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates 2>/dev/null || true)\"",
+            "case \"$actual\" in \(expectedPattern)) ;; *) echo \"Preference did not update (may be restricted by MDM or macOS)\" >&2; exit 1 ;; esac"
+        ].joined(separator: "\n")
+    }
+
+    /// Toggles `AutomaticallyInstallMacOSUpdates` in system Software Update preferences while
+    /// preserving update checks and background security responses.
+    public func setAutoOSUpdateRestart(enabled: Bool) async throws -> String {
+        try await self.runOffMain {
+            let script = Self.buildSetAutoOSUpdateRestartScript(enabled: enabled)
+            return try self.runPrivilegedShellScript(script)
+        }
+    }
+
+    public struct Host24x7ApplyResult: Equatable, Sendable {
+        public let autoUpdateDisabled: Bool
+        public let autoUpdateNeedsManualFallback: Bool
+
+        public init(autoUpdateDisabled: Bool, autoUpdateNeedsManualFallback: Bool) {
+            self.autoUpdateDisabled = autoUpdateDisabled
+            self.autoUpdateNeedsManualFallback = autoUpdateNeedsManualFallback
+        }
+    }
+
+    internal static func buildApplyAllHost24x7Script(
+        applyACPower: Bool,
+        includeAutoRestart: Bool,
+        installDaemon: Bool,
+        scriptSourcePath: String?,
+        plistSourcePath: String?,
+        defaultConfigContent: String?,
+        overwriteExistingConfig: Bool,
+        targetLogPath: String,
+        language: String,
+        disableAutoUpdate: Bool
+    ) -> String {
+        var lines: [String] = ["set -e"]
+
+        if applyACPower {
+            lines.append("/usr/bin/pmset -c sleep 0 disksleep 0 womp 1")
+            if includeAutoRestart {
+                lines.append("/usr/bin/pmset -a autorestart 1")
+            }
+        }
+
+        if installDaemon,
+           let scriptSourcePath,
+           let plistSourcePath,
+           let defaultConfigContent
+        {
+            lines.append(contentsOf: Self.buildInstallDaemonScriptLines(
+                scriptSourcePath: scriptSourcePath,
+                plistSourcePath: plistSourcePath,
+                defaultConfigContent: defaultConfigContent,
+                overwriteExistingConfig: overwriteExistingConfig,
+                targetLogPath: targetLogPath,
+                runNow: true,
+                language: language
+            ))
+        }
+
+        if disableAutoUpdate {
+            lines.append("""
+            if (
+              managed="$(/usr/bin/defaults read '/Library/Managed Preferences/com.apple.SoftwareUpdate' AutomaticallyInstallMacOSUpdates 2>/dev/null || true)"
+              if [ -n "$managed" ]; then
+                case "$managed" in 0|false|FALSE|no|NO) ;; *) exit 1 ;; esac
+              fi
+              /usr/bin/defaults write /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates -bool false
+              actual="$(/usr/bin/defaults read /Library/Preferences/com.apple.SoftwareUpdate AutomaticallyInstallMacOSUpdates 2>/dev/null || true)"
+              case "$actual" in 0|false|FALSE|no|NO) ;; *) exit 1 ;; esac
+            ); then
+              echo "MACGUARD_AUTO_UPDATE=OK"
+            else
+              echo "MACGUARD_AUTO_UPDATE=FALLBACK"
+            fi
+            """)
+        }
+
+        return lines.joined(separator: "\n")
+    }
+
+    /// Executes all pending privileged 24/7 host readiness fixes (AC power policy, watchdog install/update,
+    /// and disabling automatic macOS update reboots) in a single admin authorization prompt.
+    public func applyAllHost24x7Readiness(
+        applyACPower: Bool,
+        includeAutoRestart: Bool,
+        installDaemon: Bool,
+        config: GuardConfig?,
+        disableAutoUpdate: Bool
+    ) async throws -> Host24x7ApplyResult {
+        guard applyACPower || installDaemon || disableAutoUpdate else {
+            return Host24x7ApplyResult(autoUpdateDisabled: false, autoUpdateNeedsManualFallback: false)
+        }
+
+        return try await self.runOffMain {
+            var scriptSourcePath: String?
+            var plistSourcePath: String?
+            var defaultConfigContent: String?
+
+            if installDaemon {
+                scriptSourcePath = try self.requireBundledResource(filename: Self.scriptResourceName).path
+                plistSourcePath = try self.requireBundledResource(filename: Self.plistResourceName).path
+                if let config {
+                    defaultConfigContent = config.serialize() + "\n"
+                } else {
+                    let defaultConfigURL = try self.requireBundledResource(filename: Self.configResourceName)
+                    defaultConfigContent = (try? String(contentsOf: defaultConfigURL, encoding: .utf8))
+                        ?? (GuardConfig.defaults.serialize() + "\n")
+                }
+            }
+
+            let targetLogPath = GuardConfig.sanitizedLogFilePath(config?.logFile ?? Self.defaultLogPath)
+            let script = Self.buildApplyAllHost24x7Script(
+                applyACPower: applyACPower,
+                includeAutoRestart: includeAutoRestart,
+                installDaemon: installDaemon,
+                scriptSourcePath: scriptSourcePath,
+                plistSourcePath: plistSourcePath,
+                defaultConfigContent: defaultConfigContent,
+                overwriteExistingConfig: (config != nil),
+                targetLogPath: targetLogPath,
+                language: config?.language ?? "en",
+                disableAutoUpdate: disableAutoUpdate
+            )
+            let output = try self.runPrivilegedShellScript(script)
+            let outputLines = output
+                .split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+
+            let autoUpdateOK = outputLines.contains("MACGUARD_AUTO_UPDATE=OK")
+            let autoUpdateFallback = disableAutoUpdate && !autoUpdateOK
+            return Host24x7ApplyResult(
+                autoUpdateDisabled: autoUpdateOK,
+                autoUpdateNeedsManualFallback: autoUpdateFallback
+            )
+        }
+    }
+
     /// Safely thins purgeable APFS local Time Machine snapshots on `/` without touching user files.
     public func thinAPFSSnapshots(reclaimBytes: UInt64 = 20_000_000_000) async throws -> String {
         try await self.runOffMain {
@@ -584,21 +843,8 @@ public final class GuardService: @unchecked Sendable {
                 throw GuardActionError.executionFailed("Failed to create staging file for webhook credentials")
             }
 
-            let quotedSrc = Self.shellQuote(stagingFile.path)
-            let lines: [String] = [
-                "set -e",
-                "umask 077",
-                "mkdir -p /usr/local/etc",
-                "if [ ! -f \(quotedSrc) ] || [ -L \(quotedSrc) ]; then echo \"Invalid staging webhook file\" >&2; exit 1; fi",
-                "if [ -L \(quotedWebhookDst) ]; then echo \"Refusing symlink target: \(Self.installedWebhookPath)\" >&2; exit 1; fi",
-                "tmp_wh=\"$(mktemp /usr/local/etc/.macguard-watchdog-webhook.XXXXXX)\"",
-                "trap 'rm -f \"$tmp_wh\"' EXIT",
-                "install -m 600 -o root -g wheel \(quotedSrc) \"$tmp_wh\"",
-                "mv -f \"$tmp_wh\" \(quotedWebhookDst)",
-                "trap - EXIT"
-            ]
-
-            return try self.runPrivilegedShellScript(lines.joined(separator: "\n"))
+            let script = Self.buildSaveWebhookScript(stagingFilePath: stagingFile.path)
+            return try self.runPrivilegedShellScript(script)
         }
     }
 

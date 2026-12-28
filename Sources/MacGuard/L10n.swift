@@ -573,6 +573,33 @@ public struct L10n: Equatable, Sendable {
     }
     public var readinessAutoUpdateOff: String { self.tr("手动确认", "Manual") }
     public var openSystemSettingsButton: String { self.tr("打开设置", "Settings") }
+    public var readinessInstallWatchdogAction: String { self.tr("安装守护", "Install") }
+    public var readinessEnableLoginItemAction: String { self.tr("开启自启", "Enable") }
+    public var disableAutoUpdateButton: String { self.tr("关闭", "Disable") }
+    public var disableAutoUpdateHelp: String {
+        self.tr(
+            "通过管理员授权关闭自动安装 macOS 更新（保留更新检测与安全补丁）；也可在「软件更新 → 自动更新 ⓘ」手动关闭「安装 macOS 更新」",
+            "Disable automatic macOS update installation with admin privileges (keeps update checks & security patches). Manual path: Software Update → Automatic Updates (i) → Install macOS updates."
+        )
+    }
+    public var openAutoUpdateSettingsHelp: String {
+        self.tr(
+            "打开「系统设置 → 通用 → 软件更新」，点击「自动更新 ⓘ」可手动关闭「安装 macOS 更新」",
+            "Open System Settings → General → Software Update, click (i) next to Automatic Updates to toggle Install macOS updates."
+        )
+    }
+    public var busyDisablingAutoUpdate: String {
+        self.tr("正在关闭系统自动安装重启…", "Disabling automatic macOS update reboots…")
+    }
+    public var successDisabledAutoUpdate: String {
+        self.tr("已关闭系统自动更新重启（仍保留更新检测与安全补丁）", "Auto macOS update reboots disabled (checks & security patches kept)")
+    }
+    public var autoUpdateManualFallbackGuide: String {
+        self.tr(
+            "无法自动修改（可能受系统或 MDM 限制），已打开软件更新：请点「自动更新 ⓘ」关闭「安装 macOS 更新」",
+            "Could not update automatically (macOS/MDM restricted). Opened Software Update: click (i) next to Automatic Updates and turn off Install macOS updates."
+        )
+    }
     public var readinessUnknown: String { self.tr("未检测到", "Unknown") }
     public var optimizeACPowerButton: String { self.tr("一键应用 7×24 插电策略", "Apply 24×7 AC Power Policy") }
     public var optimizeACPowerHelp: String {
@@ -580,6 +607,33 @@ public struct L10n: Equatable, Sendable {
     }
     public var busyOptimizingACPower: String { self.tr("正在应用 7×24 插电电源策略…", "Applying 24×7 AC power policy…") }
     public var successOptimizedACPower: String { self.tr("已应用 7×24 插电防休眠策略", "24×7 AC power policy applied") }
+    public var applyAllHostSettingsButton: String {
+        self.tr("一键应用全部 7×24 配置", "Apply All 24×7 Settings")
+    }
+    public var applyAllHostSettingsHelp: String {
+        self.tr(
+            "一次授权自动完成全部未就绪项：插电防休眠、安装后台守护、开启开机自启与关闭系统自动更新重启（不修改 FileVault 磁盘加密）",
+            "Applies all pending 24×7 items in one step: AC power policy, watchdog daemon, launch at login, and disabling auto macOS update reboots (FileVault encryption is never altered automatically)."
+        )
+    }
+    public var busyApplyingAllHostSettings: String {
+        self.tr("正在一键应用全部 7×24 主机配置…", "Applying all 24×7 host settings…")
+    }
+    public var successAppliedAllHostSettings: String {
+        self.tr("已一键完成全部 7×24 主机配置", "All 24×7 host settings applied")
+    }
+    public var applyAllAutoUpdateFallbackBanner: String {
+        self.tr(
+            "电源与守护已就绪；自动更新受系统/MDM 限制，已打开软件更新：请点「自动更新 ⓘ」关闭「安装 macOS 更新」",
+            "Power & watchdog applied; auto-update was restricted by macOS/MDM. Opened Software Update: click (i) next to Automatic Updates and turn off Install macOS updates."
+        )
+    }
+    public var applyAllLoginApprovalBanner: String {
+        self.tr(
+            "其余配置已完成，请在「系统设置 → 登录项」中允许 MacGuard 开机自启",
+            "Other settings applied; approve MacGuard in System Settings → Login Items."
+        )
+    }
 
     public func readinessACPowerDetail(_ power: HostPowerStatus) -> String {
         var issues: [String] = []

@@ -841,10 +841,28 @@ struct PopoverContentView: View {
                     )
                 }
 
+                let watchdogActionTitle: String? = {
+                    if !daemonOK { return self.l10n.readinessInstallWatchdogAction }
+                    if !loginOK { return self.l10n.readinessEnableLoginItemAction }
+                    return nil
+                }()
+                let watchdogAction: (() -> Void)? = {
+                    if !daemonOK {
+                        return { Task { await self.viewModel.installDaemon() } }
+                    }
+                    if !loginOK {
+                        return { self.viewModel.toggleLaunchAtLogin(true) }
+                    }
+                    return nil
+                }()
+
                 self.readinessRow(
                     title: self.l10n.readinessWatchdogLabel,
                     detail: self.l10n.readinessWatchdogDetail(daemonOK: daemonOK, loginOK: loginOK),
-                    isOK: daemonOK && loginOK
+                    status: (daemonOK && loginOK) ? .ok : .warning,
+                    actionTitle: watchdogActionTitle,
+                    actionDisabled: self.viewModel.isBusy || !self.viewModel.hasLoadedGuardStatus,
+                    action: watchdogAction
                 )
 
                 if let autoUpdate = power.autoOSUpdateRestart {
@@ -852,8 +870,13 @@ struct PopoverContentView: View {
                         title: self.l10n.readinessAutoUpdateLabel,
                         detail: autoUpdate ? self.l10n.readinessAutoUpdateOn : self.l10n.readinessAutoUpdateOff,
                         status: autoUpdate ? .warning : .ok,
-                        actionTitle: autoUpdate ? self.l10n.openSystemSettingsButton : nil,
-                        action: autoUpdate ? { self.viewModel.openSoftwareUpdateSettings() } : nil
+                        actionTitle: autoUpdate ? self.l10n.disableAutoUpdateButton : nil,
+                        actionHelp: autoUpdate ? self.l10n.disableAutoUpdateHelp : nil,
+                        actionDisabled: self.viewModel.isBusy,
+                        action: autoUpdate ? { Task { await self.viewModel.disableAutoOSUpdateRestart() } } : nil,
+                        secondaryIconName: autoUpdate ? "arrow.up.forward.square" : nil,
+                        secondaryHelp: autoUpdate ? self.l10n.openAutoUpdateSettingsHelp : nil,
+                        secondaryAction: autoUpdate ? { self.viewModel.openSoftwareUpdateSettings() } : nil
                     )
                 }
 
@@ -869,20 +892,27 @@ struct PopoverContentView: View {
                     )
                 }
 
-                if self.viewModel.hasLoadedGuardStatus && !power.isACPowerOptimizedFor24x7 {
+                let needsAnyHostAction = !power.isACPowerOptimizedFor24x7
+                    || !daemonOK
+                    || !loginOK
+                    || self.viewModel.guardStatus.daemonNeedsUpdate
+                    || self.viewModel.guardStatus.legacyDaemonDetected
+                    || (power.autoOSUpdateRestart == true)
+
+                if self.viewModel.hasLoadedGuardStatus && needsAnyHostAction {
                     Divider().opacity(0.45)
 
                     Button {
-                        Task { await self.viewModel.applyHost24x7ACPowerProfile() }
+                        Task { await self.viewModel.applyAllHost24x7Settings() }
                     } label: {
-                        Label(self.l10n.optimizeACPowerButton, systemImage: "bolt.shield")
+                        Label(self.l10n.applyAllHostSettingsButton, systemImage: "bolt.shield")
                             .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.macGuardEmerald)
                     .controlSize(.small)
                     .disabled(self.viewModel.isBusy)
-                    .help(self.l10n.optimizeACPowerHelp)
+                    .help(self.l10n.applyAllHostSettingsHelp)
                 }
             }
         }
@@ -907,7 +937,12 @@ struct PopoverContentView: View {
         detail: String,
         status: ReadinessRowStatus,
         actionTitle: String? = nil,
-        action: (() -> Void)? = nil
+        actionHelp: String? = nil,
+        actionDisabled: Bool = false,
+        action: (() -> Void)? = nil,
+        secondaryIconName: String? = nil,
+        secondaryHelp: String? = nil,
+        secondaryAction: (() -> Void)? = nil
     ) -> some View {
         let iconName: String = {
             switch status {
@@ -942,11 +977,26 @@ struct PopoverContentView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
 
-            if let actionTitle, let action {
-                Button(actionTitle, action: action)
-                    .buttonStyle(.bordered)
-                    .controlSize(.mini)
-                    .padding(.top, 1)
+            if actionTitle != nil || secondaryIconName != nil {
+                HStack(spacing: 4) {
+                    if let actionTitle, let action {
+                        Button(actionTitle, action: action)
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .disabled(actionDisabled)
+                            .help(actionHelp ?? "")
+                    }
+                    if let secondaryIconName, let secondaryAction {
+                        Button(action: secondaryAction) {
+                            Image(systemName: secondaryIconName)
+                                .font(.system(size: 10))
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .help(secondaryHelp ?? "")
+                    }
+                }
+                .padding(.top, 1)
             }
         }
     }

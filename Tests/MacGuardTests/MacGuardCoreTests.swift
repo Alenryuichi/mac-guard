@@ -802,4 +802,161 @@ final class MacGuardCoreTests: XCTestCase {
         // External drive dropped to 8 GB (< 12 GB critical) -> critical.
         XCTAssertEqual(snapshot.overallHealth(swapUsedMB: 0, rootDiskFreeGB: 200, volumeFreeGBs: [200, 8]), .critical)
     }
+
+    // MARK: - Privileged Directory Permission Regression Tests
+
+    func testPrivilegedScriptsCreateTraversableDirectoriesBeforeTighteningUmask() throws {
+        let installScript = GuardService.buildInstallDaemonScript(
+            scriptSourcePath: "/Applications/MacGuard.app/Contents/Resources/macguard-watchdog.sh",
+            plistSourcePath: "/Applications/MacGuard.app/Contents/Resources/io.github.macguard.watchdog.plist",
+            defaultConfigContent: GuardConfig.defaults.serialize() + "\n",
+            overwriteExistingConfig: true,
+            targetLogPath: GuardService.defaultLogPath,
+            runNow: true,
+            language: "zh"
+        )
+        let saveConfigScript = GuardService.buildSaveConfigScript(
+            serializedConfig: GuardConfig.defaults.serialize() + "\n"
+        )
+        let saveWebhookScript = GuardService.buildSaveWebhookScript(
+            stagingFilePath: "/tmp/staging-webhook.conf"
+        )
+
+        for (label, script) in [
+            ("install", installScript),
+            ("saveConfig", saveConfigScript),
+            ("saveWebhook", saveWebhookScript)
+        ] {
+            let umask022Range = try XCTUnwrap(script.range(of: "umask 022"), "\(label) missing umask 022")
+            let mkdirRange = try XCTUnwrap(script.range(of: "mkdir -p "), "\(label) missing mkdir -p")
+            let chmodRange = try XCTUnwrap(script.range(of: "chmod a+rX "), "\(label) missing chmod a+rX")
+            let umask077Range = try XCTUnwrap(script.range(of: "umask 077"), "\(label) missing umask 077")
+            let mktempRange = try XCTUnwrap(script.range(of: "mktemp "), "\(label) missing mktemp")
+
+            XCTAssertLessThan(umask022Range.lowerBound, mkdirRange.lowerBound, "\(label): umask 022 must precede mkdir -p")
+            XCTAssertLessThan(mkdirRange.lowerBound, chmodRange.lowerBound, "\(label): mkdir -p must precede chmod a+rX")
+            XCTAssertLessThan(chmodRange.lowerBound, umask077Range.lowerBound, "\(label): chmod a+rX must precede umask 077")
+            XCTAssertLessThan(umask077Range.lowerBound, mktempRange.lowerBound, "\(label): umask 077 must precede mktemp")
+
+            // Verify generated script passes bash syntax check.
+            let syntaxCheck = Process()
+            syntaxCheck.executableURL = URL(fileURLWithPath: "/bin/bash")
+            syntaxCheck.arguments = ["-n"]
+            let inPipe = Pipe()
+            syntaxCheck.standardInput = inPipe
+            try syntaxCheck.run()
+            inPipe.fileHandleForWriting.write(Data(script.utf8))
+            inPipe.fileHandleForWriting.closeFile()
+            syntaxCheck.waitUntilExit()
+            XCTAssertEqual(syntaxCheck.terminationStatus, 0, "\(label) failed bash -n")
+        }
+    }
+
+    func testEnsureTraversableDirectoriesHeals0700AndPreservesUmask077ForFiles() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("macguard-dir-test-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+
+        let parent = root.appendingPathComponent("usr/local", isDirectory: true)
+        let brokenLibexec = parent.appendingPathComponent("libexec", isDirectory: true)
+        let freshEtc = parent.appendingPathComponent("etc", isDirectory: true)
+        let homebrewDir = parent.appendingPathComponent("hb", isDirectory: true)
+
+        // Simulate a host previously damaged by v1.0.0 (`umask 077` + `mkdir -p`):
+        // brokenLibexec is 0700, freshEtc does not exist yet, homebrewDir is 0775.
+        try fm.createDirectory(at: brokenLibexec, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: brokenLibexec.path)
+        try fm.createDirectory(at: homebrewDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o775])
+        try fm.setAttributes([.posixPermissions: 0o775], ofItemAtPath: homebrewDir.path)
+
+        let secretFile = freshEtc.appendingPathComponent("secret.tmp")
+        var scriptLines = ["set -e"]
+        scriptLines.append(contentsOf: GuardService.buildEnsureTraversableDirectoriesLines(
+            directories: [brokenLibexec.path, freshEtc.path, homebrewDir.path],
+            symlinkGuardDirectories: [brokenLibexec.path, freshEtc.path],
+            repairDirectories: [parent.path, brokenLibexec.path, freshEtc.path, homebrewDir.path]
+        ))
+        scriptLines.append("printf 'secret' > \(GuardService.shellQuote(secretFile.path))")
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        process.arguments = ["-c", scriptLines.joined(separator: "\n")]
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+
+        func posixMode(at path: String) throws -> Int {
+            let attrs = try fm.attributesOfItem(atPath: path)
+            return (attrs[.posixPermissions] as? NSNumber)?.intValue ?? -1
+        }
+
+        // Pre-existing 0700 directory must be self-healed to 0755.
+        XCTAssertEqual(try posixMode(at: brokenLibexec.path), 0o755)
+        // Newly created directory must be 0755 (not 0700).
+        XCTAssertEqual(try posixMode(at: freshEtc.path), 0o755)
+        // Pre-existing 0775 directory must retain group-write bit.
+        XCTAssertEqual(try posixMode(at: homebrewDir.path), 0o775)
+        // Files created after the umask 077 transition must remain 0600.
+        XCTAssertEqual(try posixMode(at: secretFile.path), 0o600)
+    }
+
+    func testBuildSetAutoOSUpdateRestartScriptSyntaxAndBehavior() throws {
+        let disableScript = GuardService.buildSetAutoOSUpdateRestartScript(enabled: false)
+        XCTAssertTrue(disableScript.contains("AutomaticallyInstallMacOSUpdates -bool false"))
+        XCTAssertTrue(disableScript.contains("Managed Preferences/com.apple.SoftwareUpdate"))
+        XCTAssertTrue(disableScript.contains("0|false|FALSE|no|NO"))
+
+        let enableScript = GuardService.buildSetAutoOSUpdateRestartScript(enabled: true)
+        XCTAssertTrue(enableScript.contains("AutomaticallyInstallMacOSUpdates -bool true"))
+        XCTAssertTrue(enableScript.contains("1|true|TRUE|yes|YES"))
+
+        for (label, script) in [("disable", disableScript), ("enable", enableScript)] {
+            let syntaxCheck = Process()
+            syntaxCheck.executableURL = URL(fileURLWithPath: "/bin/bash")
+            syntaxCheck.arguments = ["-n"]
+            let inPipe = Pipe()
+            syntaxCheck.standardInput = inPipe
+            try syntaxCheck.run()
+            inPipe.fileHandleForWriting.write(Data(script.utf8))
+            inPipe.fileHandleForWriting.closeFile()
+            syntaxCheck.waitUntilExit()
+            XCTAssertEqual(syntaxCheck.terminationStatus, 0, "\(label) auto-update script failed bash -n")
+        }
+    }
+
+    func testBuildApplyAllHost24x7ScriptCombinesAllPrivilegedStepsCleanly() throws {
+        let fullScript = GuardService.buildApplyAllHost24x7Script(
+            applyACPower: true,
+            includeAutoRestart: true,
+            installDaemon: true,
+            scriptSourcePath: "/Applications/MacGuard.app/Contents/Resources/macguard-watchdog.sh",
+            plistSourcePath: "/Applications/MacGuard.app/Contents/Resources/io.github.macguard.watchdog.plist",
+            defaultConfigContent: GuardConfig.defaults.serialize() + "\n",
+            overwriteExistingConfig: true,
+            targetLogPath: GuardService.defaultLogPath,
+            language: "zh",
+            disableAutoUpdate: true
+        )
+
+        XCTAssertTrue(fullScript.contains("/usr/bin/pmset -c sleep 0 disksleep 0 womp 1"))
+        XCTAssertTrue(fullScript.contains("/usr/bin/pmset -a autorestart 1"))
+        XCTAssertTrue(fullScript.contains("umask 022"))
+        XCTAssertTrue(fullScript.contains("chmod a+rX "))
+        XCTAssertTrue(fullScript.contains("/bin/launchctl bootstrap system"))
+        XCTAssertTrue(fullScript.contains("AutomaticallyInstallMacOSUpdates -bool false"))
+        XCTAssertTrue(fullScript.contains("MACGUARD_AUTO_UPDATE=OK"))
+        XCTAssertTrue(fullScript.contains("MACGUARD_AUTO_UPDATE=FALLBACK"))
+
+        let syntaxCheck = Process()
+        syntaxCheck.executableURL = URL(fileURLWithPath: "/bin/bash")
+        syntaxCheck.arguments = ["-n"]
+        let inPipe = Pipe()
+        syntaxCheck.standardInput = inPipe
+        try syntaxCheck.run()
+        inPipe.fileHandleForWriting.write(Data(fullScript.utf8))
+        inPipe.fileHandleForWriting.closeFile()
+        syntaxCheck.waitUntilExit()
+        XCTAssertEqual(syntaxCheck.terminationStatus, 0, "apply-all script failed bash -n")
+    }
 }
