@@ -4,6 +4,15 @@ All notable changes to **MacGuard** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.1] - 2026-12-28
+
+### Fixed
+- **Fresh Mac Watchdog Directory Permissions**: Create and self-heal `/usr/local/libexec` and `/usr/local/etc` under `umask 022` + `chmod a+rX` before tightening to `umask 077` for staging files and `0600` webhook secrets, preventing `Permission denied` (`0700`) status misdetection by the non-root menu bar app on Macs without pre-existing `/usr/local/libexec`.
+
+### Added
+- **One-Click "Apply All 24×7 Settings"**: Combines pending AC power policy (`pmset`), watchdog install/update, disabling automatic macOS update reboots, and Login Item registration (`SMAppService`) into a single action and single administrator authorization prompt while leaving FileVault encryption untouched.
+- **24×7 Host Inline Quick Actions & Guided Fallback**: Added inline **Install** / **Enable** actions for Watchdog & Login Item and one-click **Disable** for Auto macOS Update Reboots (`AutomaticallyInstallMacOSUpdates = false`) with readback verification and automatic Software Update Settings guidance when restricted by macOS/MDM.
+
 ## [1.0.0] - 2026-12-25
 
 ### Added
