@@ -929,6 +929,10 @@ final class MacGuardCoreTests: XCTestCase {
         let fullScript = GuardService.buildApplyAllHost24x7Script(
             applyACPower: true,
             includeAutoRestart: true,
+            hardenStandby: true,
+            hardenAutoPowerOff: true,
+            hardenTTYs: true,
+            hardenTCPKeepAlive: true,
             installDaemon: true,
             scriptSourcePath: "/Applications/MacGuard.app/Contents/Resources/macguard-watchdog.sh",
             plistSourcePath: "/Applications/MacGuard.app/Contents/Resources/io.github.macguard.watchdog.plist",
@@ -936,17 +940,36 @@ final class MacGuardCoreTests: XCTestCase {
             overwriteExistingConfig: true,
             targetLogPath: GuardService.defaultLogPath,
             language: "zh",
-            disableAutoUpdate: true
+            disableAutoUpdate: true,
+            enableClosedDisplay: true,
+            clamshellScriptSourcePath: "/Applications/MacGuard.app/Contents/Resources/macguard-clamshell.sh",
+            clamshellPlistSourcePath: "/Applications/MacGuard.app/Contents/Resources/io.github.macguard.clamshell.plist",
+            resyncInstalledDaemons: true,
+            resyncWatchdog: true,
+            resyncClamshell: true,
+            repairPermissionsOnly: true
         )
 
         XCTAssertTrue(fullScript.contains("/usr/bin/pmset -c sleep 0 disksleep 0 womp 1"))
-        XCTAssertTrue(fullScript.contains("/usr/bin/pmset -a autorestart 1"))
+        XCTAssertTrue(fullScript.contains("/usr/bin/pmset -c autorestart 1"))
+        XCTAssertTrue(fullScript.contains("/usr/bin/pmset -c standby 0"))
+        XCTAssertTrue(fullScript.contains("/usr/bin/pmset -c autopoweroff 0"))
+        XCTAssertTrue(fullScript.contains("/usr/bin/pmset -c ttyskeepawake 1"))
+        XCTAssertTrue(fullScript.contains("/usr/bin/pmset -c tcpkeepalive 1"))
+        XCTAssertTrue(fullScript.contains("MACGUARD_PMSET_EXTRA=OK"))
+        XCTAssertTrue(fullScript.contains("MACGUARD_PMSET_EXTRA=FALLBACK"))
+        XCTAssertTrue(fullScript.contains("MACGUARD_DAEMON_SYNC=OK"))
+        XCTAssertFalse(fullScript.contains("pmset -b"))
         XCTAssertTrue(fullScript.contains("umask 022"))
         XCTAssertTrue(fullScript.contains("chmod a+rX "))
         XCTAssertTrue(fullScript.contains("/bin/launchctl bootstrap system"))
         XCTAssertTrue(fullScript.contains("AutomaticallyInstallMacOSUpdates -bool false"))
         XCTAssertTrue(fullScript.contains("MACGUARD_AUTO_UPDATE=OK"))
         XCTAssertTrue(fullScript.contains("MACGUARD_AUTO_UPDATE=FALLBACK"))
+        XCTAssertTrue(fullScript.contains("/usr/bin/pmset -a disablesleep 1"))
+        XCTAssertTrue(fullScript.contains("system/io.github.macguard.clamshell"))
+        XCTAssertTrue(fullScript.contains("MACGUARD_CLOSED_DISPLAY=OK"))
+        XCTAssertTrue(fullScript.contains("MACGUARD_CLOSED_DISPLAY=NEEDS_AC"))
 
         let syntaxCheck = Process()
         syntaxCheck.executableURL = URL(fileURLWithPath: "/bin/bash")
@@ -958,5 +981,261 @@ final class MacGuardCoreTests: XCTestCase {
         inPipe.fileHandleForWriting.closeFile()
         syntaxCheck.waitUntilExit()
         XCTAssertEqual(syntaxCheck.terminationStatus, 0, "apply-all script failed bash -n")
+    }
+
+    func testBuildUninstallDaemonScriptCleansHeartbeatAndAppSymlinkSafely() throws {
+        let script = GuardService.buildUninstallDaemonScript()
+        XCTAssertTrue(script.contains("/usr/bin/pmset -a disablesleep 0"))
+        XCTAssertTrue(script.contains(GuardService.installedWebhookPath))
+        XCTAssertTrue(script.contains(GuardService.installedHeartbeatPath))
+        XCTAssertTrue(script.contains("if [ -L '/usr/local/bin/macguard' ]; then"))
+        XCTAssertTrue(script.contains("/Applications/MacGuard.app/*) rm -f '/usr/local/bin/macguard'"))
+
+        let syntaxCheck = Process()
+        syntaxCheck.executableURL = URL(fileURLWithPath: "/bin/bash")
+        syntaxCheck.arguments = ["-n"]
+        let inPipe = Pipe()
+        syntaxCheck.standardInput = inPipe
+        try syntaxCheck.run()
+        inPipe.fileHandleForWriting.write(Data(script.utf8))
+        inPipe.fileHandleForWriting.closeFile()
+        syntaxCheck.waitUntilExit()
+        XCTAssertEqual(syntaxCheck.terminationStatus, 0, "uninstall script failed bash -n")
+    }
+
+    func testMergeRunawayProcessesCombinesCPUStuckAndMemoryAlertsSafely() {
+        let cpuProc = RunawayProcess(
+            pid: 200,
+            name: "swiftc",
+            cpuPercent: 180.0,
+            memoryMB: 1200,
+            state: "R",
+            isCurrentUser: true,
+            reason: .sustainedHighCPU
+        )
+        let memAlertSamePID = MemoryLeakAlert(
+            pid: 200,
+            name: "swiftc",
+            cpuPercent: 180.0,
+            memoryMB: 5200,
+            usedPhysFootprint: true,
+            state: "R",
+            isCurrentUser: true,
+            thresholdMB: 2048,
+            isExtremeLeak: false,
+            pressureLevel: .warn,
+            sustainedSeconds: 45
+        )
+        let windowServerAlert = MemoryLeakAlert(
+            pid: 88,
+            name: "WindowServer",
+            cpuPercent: 15.0,
+            memoryMB: 7200,
+            usedPhysFootprint: false,
+            state: "S",
+            isCurrentUser: false,
+            thresholdMB: 6144,
+            isExtremeLeak: true,
+            pressureLevel: .warn,
+            sustainedSeconds: 60
+        )
+        let userLeakAlert = MemoryLeakAlert(
+            pid: 300,
+            name: "node",
+            cpuPercent: 12.0,
+            memoryMB: 4800,
+            usedPhysFootprint: true,
+            state: "S",
+            isCurrentUser: true,
+            thresholdMB: 2048,
+            isExtremeLeak: false,
+            pressureLevel: .warn,
+            sustainedSeconds: 35
+        )
+
+        let merged = GuardService.mergeRunawayProcesses(
+            cpuStuck: [cpuProc],
+            memoryAlerts: [memAlertSamePID, windowServerAlert, userLeakAlert]
+        )
+        XCTAssertEqual(merged.count, 3)
+        XCTAssertEqual(merged[0].pid, 200)
+        XCTAssertEqual(merged[0].reason, .sustainedHighCPU)
+        XCTAssertEqual(merged[0].memoryMB, 5200)
+
+        let ws = merged.first(where: { $0.pid == 88 })
+        XCTAssertEqual(ws?.reason, .sustainedHighMemory)
+        XCTAssertEqual(ws?.isCurrentUser, false)
+
+        let node = merged.first(where: { $0.pid == 300 })
+        XCTAssertEqual(node?.reason, .sustainedHighMemory)
+        XCTAssertEqual(node?.isCurrentUser, true)
+    }
+
+    func testHostPowerAndSnapshotReflectACHardeningAndArtifactAudit() {
+        let pmsetWithStandby = """
+        AC Power:
+         sleep                0
+         disksleep            0
+         womp                 1
+         autorestart          1
+         standby              1
+         ttyskeepawake        0
+        """
+        let remote = RemoteAccessStatus(sshRemoteLoginEnabled: true, screenSharingEnabled: false)
+        let status = GuardService.parseHostPower(pmsetOutput: pmsetWithStandby, remoteAccess: remote)
+        XCTAssertFalse(status.isACPowerOptimizedFor24x7)
+        XCTAssertTrue(status.acHardening.needsStandbyHardening)
+        XCTAssertTrue(status.acHardening.needsTTYsKeepAwakeHardening)
+        XCTAssertEqual(status.remoteAccess.sshRemoteLoginEnabled, true)
+        XCTAssertEqual(status.remoteAccess.screenSharingEnabled, false)
+
+        let anomalyAudit = HostArtifactAudit(
+            state: .permissionAnomaly,
+            watchdogInstalled: true,
+            clamshellInstalled: false,
+            watchdogNeedsSync: false,
+            clamshellNeedsSync: false,
+            driftedArtifacts: [],
+            permissionAnomalies: [
+                HostArtifactAnomaly(
+                    kind: .libexecDirectory,
+                    path: "/usr/local/libexec",
+                    anomaly: .directoryNotTraversable,
+                    detail: "mode 0700"
+                )
+            ]
+        )
+        let snapshotWithAnomaly = GuardStatusSnapshot(
+            timestamp: Date(),
+            daemonInstalled: true,
+            daemonLoaded: true,
+            daemons: [],
+            spotlightVolumes: [],
+            recentLogs: [],
+            config: .defaults,
+            heartbeatConfiguredOnHost: true,
+            artifactAudit: anomalyAudit
+        )
+        XCTAssertTrue(snapshotWithAnomaly.heartbeatConfiguredOnHost)
+        XCTAssertEqual(snapshotWithAnomaly.overallHealth(swapUsedMB: 0), .warning)
+    }
+
+    // MARK: - Closed-Display Mode & Safety Guard Tests
+
+    func testParseSleepDisabledFromIORegAndPmset() {
+        XCTAssertTrue(GuardService.parseSleepDisabled(#"  |   "SleepDisabled" = Yes"#))
+        XCTAssertFalse(GuardService.parseSleepDisabled(#"  |   "SleepDisabled" = No"#))
+        XCTAssertTrue(GuardService.parseSleepDisabled(" SleepDisabled\t\t1\n"))
+        XCTAssertFalse(GuardService.parseSleepDisabled(" SleepDisabled\t\t0\n"))
+        XCTAssertFalse(GuardService.parseSleepDisabled(""))
+    }
+
+    func testBuildSetClosedDisplayModeScriptsPassSyntaxAndVerifyGuards() throws {
+        let enableScript = GuardService.buildSetClosedDisplayModeScript(
+            enabled: true,
+            scriptSourcePath: "/Applications/MacGuard.app/Contents/Resources/macguard-clamshell.sh",
+            plistSourcePath: "/Applications/MacGuard.app/Contents/Resources/io.github.macguard.clamshell.plist",
+            targetLogPath: GuardService.defaultLogPath
+        )
+        XCTAssertTrue(enableScript.contains("'AC Power'"))
+        XCTAssertTrue(enableScript.contains("umask 022"))
+        XCTAssertTrue(enableScript.contains("chmod a+rX "))
+        XCTAssertTrue(enableScript.contains("umask 077"))
+        XCTAssertTrue(enableScript.contains("/usr/bin/pmset -a disablesleep 1"))
+        XCTAssertTrue(enableScript.contains("system/io.github.macguard.clamshell"))
+
+        let disableScript = GuardService.buildSetClosedDisplayModeScript(
+            enabled: false,
+            scriptSourcePath: nil,
+            plistSourcePath: nil,
+            targetLogPath: GuardService.defaultLogPath
+        )
+        XCTAssertTrue(disableScript.contains("/usr/bin/pmset -a disablesleep 0"))
+        XCTAssertTrue(disableScript.contains("launchctl bootout"))
+
+        for (label, script) in [("enable", enableScript), ("disable", disableScript)] {
+            let syntaxCheck = Process()
+            syntaxCheck.executableURL = URL(fileURLWithPath: "/bin/bash")
+            syntaxCheck.arguments = ["-n"]
+            let inPipe = Pipe()
+            syntaxCheck.standardInput = inPipe
+            try syntaxCheck.run()
+            inPipe.fileHandleForWriting.write(Data(script.utf8))
+            inPipe.fileHandleForWriting.closeFile()
+            syntaxCheck.waitUntilExit()
+            XCTAssertEqual(syntaxCheck.terminationStatus, 0, "clamshell \(label) script failed bash -n")
+        }
+    }
+
+    func testClamshellGuardScriptSafetyEvaluatorScenarios() throws {
+        let scriptURL = try XCTUnwrap(
+            Bundle.module.url(forResource: "macguard-clamshell", withExtension: "sh", subdirectory: "Resources")
+                ?? Bundle.module.url(forResource: "macguard-clamshell", withExtension: "sh"),
+            "Missing bundled macguard-clamshell.sh"
+        )
+
+        func runEval(batt: String, therm: String) throws -> String {
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/bash")
+            process.arguments = [scriptURL.path, "--test-eval"]
+            var env = ProcessInfo.processInfo.environment
+            env["MACGUARD_CLAMSHELL_MOCK_BATT"] = batt
+            env["MACGUARD_CLAMSHELL_MOCK_THERM"] = therm
+            process.environment = env
+            let outPipe = Pipe()
+            process.standardOutput = outPipe
+            try process.run()
+            process.waitUntilExit()
+            XCTAssertEqual(process.terminationStatus, 0)
+            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            return String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        let normalTherm = "Note: No thermal warning level has been recorded\n"
+
+        // 1. Newly plugged in at 7% charging -> MUST remain SAFE (do not disarm while actively charging).
+        XCTAssertEqual(
+            try runEval(
+                batt: "Now drawing from 'AC Power'\n -InternalBattery-0\t7%; charging; 10:00 remaining present: true\n",
+                therm: normalTherm
+            ),
+            "SAFE"
+        )
+
+        // 2. Plugged in at 100% charged -> SAFE.
+        XCTAssertEqual(
+            try runEval(
+                batt: "Now drawing from 'AC Power'\n -InternalBattery-0\t100%; charged; 0:00 remaining present: true\n",
+                therm: normalTherm
+            ),
+            "SAFE"
+        )
+
+        // 3. Unplugged from AC power (even at 95%) -> DISARM:unplugged immediately.
+        XCTAssertEqual(
+            try runEval(
+                batt: "Now drawing from 'Battery Power'\n -InternalBattery-0\t95%; discharging; 8:10 remaining present: true\n",
+                therm: normalTherm
+            ),
+            "DISARM:unplugged"
+        )
+
+        // 4. Plugged into weak charger and discharging at <= 15% -> DISARM:low_battery.
+        XCTAssertEqual(
+            try runEval(
+                batt: "Now drawing from 'AC Power'\n -InternalBattery-0\t12%; discharging; 0:25 remaining present: true\n",
+                therm: normalTherm
+            ),
+            "DISARM:low_battery"
+        )
+
+        // 5. Severe thermal throttling (CPU_Speed_Limit <= 50) -> DISARM:overheated.
+        XCTAssertEqual(
+            try runEval(
+                batt: "Now drawing from 'AC Power'\n -InternalBattery-0\t88%; charged; 0:00 remaining present: true\n",
+                therm: "CPU_Scheduler_Limit = 100\nCPU_Available_CPUs = 10\nCPU_Speed_Limit = 45\n"
+            ),
+            "DISARM:overheated"
+        )
     }
 }

@@ -603,6 +603,9 @@ struct PopoverContentView: View {
         let isActive = self.viewModel.isKeepingAwake
         let mode = self.viewModel.keepAwakeMode
         let battery = self.viewModel.metrics.battery
+        let power = self.viewModel.guardStatus.hostPower
+        let closedDisplayOn = power.closedDisplaySleepDisabled
+        let closedDisplayGuarded = power.closedDisplayGuardLoaded
         let isLowBatteryPaused = (mode == .always)
             && !isActive
             && battery.hasBattery
@@ -610,58 +613,134 @@ struct PopoverContentView: View {
             && battery.chargePercent < self.viewModel.stopAwakeBelowBattery
 
         let statusColor: Color = isActive ? .macGuardEmerald : (isLowBatteryPaused ? .orange : .secondary)
+        let cardHighlighted = isActive || closedDisplayOn
 
-        return HStack(spacing: 8) {
-            Image(systemName: isActive ? "cup.and.saucer.fill" : "cup.and.saucer")
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(isActive ? Color.macGuardEmerald : Color.secondary)
-                .frame(width: 18)
+        return VStack(spacing: 7.5) {
+            HStack(spacing: 8) {
+                Image(systemName: isActive ? "cup.and.saucer.fill" : "cup.and.saucer")
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(isActive ? Color.macGuardEmerald : Color.secondary)
+                    .frame(width: 18)
 
-            VStack(alignment: .leading, spacing: 1.5) {
-                Text(self.l10n.keepAwakeTitle)
-                    .font(.system(size: 11.5, weight: .semibold))
-                Text(
-                    self.l10n.keepAwakeStatusSummary(
-                        mode: mode,
-                        isKeepingAwake: isActive,
-                        allowDisplaySleep: self.viewModel.allowDisplaySleep,
-                        stopBelowBattery: self.viewModel.stopAwakeBelowBattery,
-                        battery: battery
+                VStack(alignment: .leading, spacing: 1.5) {
+                    Text(self.l10n.keepAwakeTitle)
+                        .font(.system(size: 11.5, weight: .semibold))
+                    Text(
+                        self.l10n.keepAwakeStatusSummary(
+                            mode: mode,
+                            isKeepingAwake: isActive,
+                            allowDisplaySleep: self.viewModel.allowDisplaySleep,
+                            stopBelowBattery: self.viewModel.stopAwakeBelowBattery,
+                            battery: battery
+                        )
                     )
-                )
-                .font(.system(size: 10))
-                .foregroundStyle(statusColor)
-                .lineLimit(1)
-                .truncationMode(.tail)
-            }
-
-            Spacer(minLength: 4)
-
-            HStack(spacing: 2) {
-                ForEach(KeepAwakeMode.allCases, id: \.self) { option in
-                    let isSelected = (mode == option)
-                    Button {
-                        self.viewModel.setKeepAwakeMode(option)
-                    } label: {
-                        Text(self.l10n.keepAwakeShortSegment(option))
-                            .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
-                            .foregroundStyle(isSelected ? Color.macGuardInkInverse : Color.secondary)
-                            .padding(.horizontal, 6.5)
-                            .padding(.vertical, 3.5)
-                            .background(
-                                isSelected ? Color.macGuardInk : Color.clear,
-                                in: RoundedRectangle(cornerRadius: 5.5, style: .continuous)
-                            )
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
+                    .font(.system(size: 10))
+                    .foregroundStyle(statusColor)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                 }
+
+                Spacer(minLength: 4)
+
+                HStack(spacing: 2) {
+                    ForEach(KeepAwakeMode.allCases, id: \.self) { option in
+                        let isSelected = (mode == option)
+                        Button {
+                            self.viewModel.setKeepAwakeMode(option)
+                        } label: {
+                            Text(self.l10n.keepAwakeShortSegment(option))
+                                .font(.system(size: 10, weight: isSelected ? .semibold : .medium))
+                                .foregroundStyle(isSelected ? Color.macGuardInkInverse : Color.secondary)
+                                .padding(.horizontal, 6.5)
+                                .padding(.vertical, 3.5)
+                                .background(
+                                    isSelected ? Color.macGuardInk : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 5.5, style: .continuous)
+                                )
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(2)
+                .background(
+                    Color.primary.opacity(0.06),
+                    in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+                )
             }
-            .padding(2)
-            .background(
-                Color.primary.opacity(0.06),
-                in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-            )
+
+            if battery.hasBattery {
+                Divider().opacity(0.45)
+
+                let closedDisplaySubtitle: String = {
+                    if closedDisplayOn {
+                        return closedDisplayGuarded
+                            ? self.l10n.closedDisplayActiveGuardedSummary
+                            : self.l10n.closedDisplayActiveUnguardedSummary
+                    }
+                    return battery.isPluggedIn
+                        ? self.l10n.closedDisplayOffPluggedSummary
+                        : self.l10n.closedDisplayOffBatterySummary
+                }()
+                let closedDisplayColor: Color = {
+                    if closedDisplayOn {
+                        return closedDisplayGuarded ? .macGuardEmerald : .orange
+                    }
+                    return .secondary
+                }()
+
+                HStack(spacing: 8) {
+                    Image(systemName: closedDisplayOn ? "laptopcomputer.slash" : "laptopcomputer")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(closedDisplayOn ? closedDisplayColor : Color.secondary)
+                        .frame(width: 18)
+
+                    VStack(alignment: .leading, spacing: 1.5) {
+                        HStack(spacing: 5) {
+                            Text(self.l10n.closedDisplayTitle)
+                                .font(.system(size: 11.5, weight: .semibold))
+                            if closedDisplayOn {
+                                Text(closedDisplayGuarded ? self.l10n.closedDisplayActiveTag : self.l10n.closedDisplayUnguardedTag)
+                                    .font(.system(size: 9, weight: .semibold))
+                                    .foregroundStyle(closedDisplayColor)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(closedDisplayColor.opacity(0.14), in: Capsule())
+                            }
+                        }
+                        Text(closedDisplaySubtitle)
+                            .font(.system(size: 10))
+                            .foregroundStyle(closedDisplayColor)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+
+                    Spacer(minLength: 4)
+
+                    Toggle(
+                        "",
+                        isOn: Binding(
+                            get: { closedDisplayOn },
+                            set: { newValue in
+                                guard newValue != closedDisplayOn else { return }
+                                Task {
+                                    await self.viewModel.toggleClosedDisplayMode(newValue)
+                                }
+                            }
+                        )
+                    )
+                    .labelsHidden()
+                    .toggleStyle(.switch)
+                    .tint(.macGuardEmerald)
+                    .controlSize(.mini)
+                    .disabled(
+                        self.viewModel.isBusy
+                            || !self.viewModel.hasLoadedGuardStatus
+                            || (!closedDisplayOn && !battery.isPluggedIn)
+                    )
+                }
+                .help(self.l10n.closedDisplaySettingsHint)
+            }
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 8.5)
@@ -672,8 +751,8 @@ struct PopoverContentView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(
-                    isActive ? Color.macGuardEmerald.opacity(0.28) : Color.primary.opacity(0.08),
-                    lineWidth: isActive ? 0.75 : 0.5
+                    cardHighlighted ? Color.macGuardEmerald.opacity(0.28) : Color.primary.opacity(0.08),
+                    lineWidth: cardHighlighted ? 0.75 : 0.5
                 )
         )
     }
@@ -808,9 +887,15 @@ struct PopoverContentView: View {
 
     private var hostReadinessCard: some View {
         let power = self.viewModel.guardStatus.hostPower
+        let audit = self.viewModel.guardStatus.artifactAudit
         let progress = self.viewModel.hostReadinessProgress
         let allReady = progress.total > 0 && progress.passed == progress.total
-        let acPowerOK = (power.acSleepMinutes == 0 && power.acDiskSleepMinutes == 0 && power.acWakeOnNetwork == true)
+        let acPowerOK = (
+            power.acSleepMinutes == 0
+                && power.acDiskSleepMinutes == 0
+                && power.acWakeOnNetwork == true
+                && power.acHardening.isHardenedFor24x7
+        )
         let daemonOK = self.viewModel.guardStatus.daemonInstalled && self.viewModel.guardStatus.daemonLoaded
         let loginOK = self.viewModel.launchAtLogin
 
@@ -865,6 +950,21 @@ struct PopoverContentView: View {
                     action: watchdogAction
                 )
 
+                if audit.state != .notInstalled && audit.needsAttention {
+                    self.readinessRow(
+                        title: self.l10n.readinessArtifactAuditLabel,
+                        detail: self.l10n.readinessArtifactAuditDetail(audit),
+                        status: .warning,
+                        actionTitle: audit.hasPermissionAnomaly
+                            ? self.l10n.repairDaemonPermissionsButton
+                            : self.l10n.syncDaemonButton,
+                        actionDisabled: self.viewModel.isBusy || !self.viewModel.hasLoadedGuardStatus,
+                        action: {
+                            Task { await self.viewModel.resyncInstalledDaemons() }
+                        }
+                    )
+                }
+
                 if let autoUpdate = power.autoOSUpdateRestart {
                     self.readinessRow(
                         title: self.l10n.readinessAutoUpdateLabel,
@@ -880,6 +980,37 @@ struct PopoverContentView: View {
                     )
                 }
 
+                if self.viewModel.metrics.battery.hasBattery {
+                    let closedOn = power.closedDisplaySleepDisabled
+                    let guarded = power.closedDisplayGuardLoaded
+                    let pluggedIn = self.viewModel.metrics.battery.isPluggedIn
+                    let closedOK = closedOn && guarded
+                    let closedStatus: ReadinessRowStatus = closedOK ? .ok : .warning
+                    let closedDetail: String = {
+                        if closedOn {
+                            return guarded
+                                ? self.l10n.closedDisplayActiveGuardedSummary
+                                : self.l10n.closedDisplayActiveUnguardedSummary
+                        }
+                        return pluggedIn
+                            ? self.l10n.closedDisplayOffPluggedSummary
+                            : self.l10n.closedDisplayOffBatterySummary
+                    }()
+                    self.readinessRow(
+                        title: self.l10n.closedDisplayReadinessTitle,
+                        detail: closedDetail,
+                        status: closedStatus,
+                        actionTitle: closedOn ? self.l10n.closedDisplayDisableButton : self.l10n.closedDisplayEnableButton,
+                        actionHelp: self.l10n.closedDisplaySettingsHint,
+                        actionDisabled: self.viewModel.isBusy
+                            || !self.viewModel.hasLoadedGuardStatus
+                            || (!closedOn && !pluggedIn),
+                        action: {
+                            Task { await self.viewModel.toggleClosedDisplayMode(!closedOn) }
+                        }
+                    )
+                }
+
                 if let fileVault = power.fileVaultEnabled {
                     let isLaptop = self.viewModel.metrics.battery.hasBattery
                     let fvDetail = fileVault
@@ -892,12 +1023,27 @@ struct PopoverContentView: View {
                     )
                 }
 
+                if power.remoteAccess.sshRemoteLoginEnabled != nil || power.remoteAccess.screenSharingEnabled != nil {
+                    self.readinessRow(
+                        title: self.l10n.readinessRemoteAccessLabel,
+                        detail: self.l10n.readinessRemoteAccessDetail(power.remoteAccess),
+                        status: .info
+                    )
+                }
+
+                let closedDisplayOK = power.closedDisplaySleepDisabled && power.closedDisplayGuardLoaded
+                let canApplyClosedDisplay = self.viewModel.metrics.battery.hasBattery
+                    && self.viewModel.metrics.battery.isPluggedIn
+                    && !closedDisplayOK
+
                 let needsAnyHostAction = !power.isACPowerOptimizedFor24x7
                     || !daemonOK
                     || !loginOK
                     || self.viewModel.guardStatus.daemonNeedsUpdate
                     || self.viewModel.guardStatus.legacyDaemonDetected
+                    || (audit.state != .notInstalled && audit.needsAttention)
                     || (power.autoOSUpdateRestart == true)
+                    || canApplyClosedDisplay
 
                 if self.viewModel.hasLoadedGuardStatus && needsAnyHostAction {
                     Divider().opacity(0.45)
@@ -1427,6 +1573,7 @@ private struct RunawayProcessRow: View {
         switch self.process.reason {
         case .stuckState: return .red
         case .sustainedHighCPU: return .orange
+        case .sustainedHighMemory: return .orange
         }
     }
 }

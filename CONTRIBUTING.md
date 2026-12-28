@@ -11,6 +11,7 @@ Before opening a pull request, please keep MacGuard's core invariants in mind:
 3. **Strict privilege separation**: Daily telemetry, Keep Awake (`IOPMAssertion`), and UI must run unprivileged. Only explicit host-changing actions should request macOS administrator approval.
 4. **High-ROI 24×7 focus**: Keep the UI calm, compact (`340×540`), and free of clutter. Every indicator should help keep an always-on Mac healthy and recoverable.
 5. **macOS 13+ compatibility**: Avoid macOS 14+-only APIs (such as `NSBezierPath.cgPath`) without availability checks.
+6. **"Apply All" completeness**: Every new actionable 24×7 Host readiness feature must be wired into both its inline row action and the unified **Apply All 24×7 Settings** single-prompt flow (see [AGENTS.md](AGENTS.md)).
 
 ## Local Development
 
@@ -19,7 +20,7 @@ Before opening a pull request, please keep MacGuard's core invariants in mind:
 make test
 
 # Validate shell scripts
-bash -n scripts/package-app.sh Sources/MacGuardCore/Resources/macguard-watchdog.sh
+bash -n scripts/package-app.sh Sources/MacGuardCore/Resources/macguard-watchdog.sh Sources/MacGuardCore/Resources/macguard-clamshell.sh
 
 # Build and launch locally
 make run
@@ -31,7 +32,8 @@ make app-universal
 ## Pull Request Checklist
 
 - [ ] `make test` passes with zero failures (add unit tests in `Tests/MacGuardTests/` for core logic changes).
-- [ ] `bash -n` passes if any `.sh` script was touched.
+- [ ] `bash -n` passes on all `.sh` scripts.
 - [ ] `make app` builds and passes `codesign --verify --deep --strict`.
+- [ ] Any new actionable 24×7 host readiness check is integrated into **Apply All 24×7 Settings**, `uninstallDaemon()` cleanup, and [SECURITY.md](SECURITY.md).
 - [ ] Both English and Simplified Chinese strings in `Sources/MacGuard/L10n.swift` are updated for any UI copy change.
 - [ ] No hardcoded personal paths, hostnames, volume names, or secrets in code, tests, or screenshots.

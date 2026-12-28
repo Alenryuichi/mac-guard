@@ -169,6 +169,59 @@ struct SettingsSubView: View {
                         selection: self.$viewModel.stopAwakeBelowBattery,
                         presets: Self.batteryFloorOptionsPct
                     )
+
+                    Divider().opacity(0.45)
+
+                    let closedOn = self.viewModel.guardStatus.hostPower.closedDisplaySleepDisabled
+                    let guarded = self.viewModel.guardStatus.hostPower.closedDisplayGuardLoaded
+                    let pluggedIn = self.viewModel.metrics.battery.isPluggedIn
+                    let closedBadgeColor: Color = closedOn ? (guarded ? .macGuardEmerald : .orange) : .secondary
+
+                    HStack(alignment: .center, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            HStack(spacing: 5) {
+                                Text(self.l10n.closedDisplayTitle)
+                                    .font(.system(size: 11.5))
+                                    .lineLimit(1)
+                                if closedOn {
+                                    Text(guarded ? self.l10n.closedDisplayActiveTag : self.l10n.closedDisplayUnguardedTag)
+                                        .font(.system(size: 9, weight: .semibold))
+                                        .foregroundStyle(closedBadgeColor)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(closedBadgeColor.opacity(0.13), in: Capsule())
+                                }
+                            }
+                            Text(self.l10n.closedDisplaySettingsHint)
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+
+                        Spacer(minLength: 4)
+
+                        Toggle(
+                            "",
+                            isOn: Binding(
+                                get: { closedOn },
+                                set: { newValue in
+                                    guard newValue != closedOn else { return }
+                                    Task {
+                                        await self.viewModel.toggleClosedDisplayMode(newValue)
+                                    }
+                                }
+                            )
+                        )
+                        .labelsHidden()
+                        .toggleStyle(.switch)
+                        .tint(.macGuardEmerald)
+                        .controlSize(.mini)
+                        .disabled(
+                            self.viewModel.isBusy
+                                || !self.viewModel.hasLoadedGuardStatus
+                                || (!closedOn && !pluggedIn)
+                        )
+                    }
                 }
 
                 Divider().opacity(0.45)
@@ -381,6 +434,107 @@ struct SettingsSubView: View {
                     .controlSize(.small)
                     .disabled(self.viewModel.isBusy || (!configured && !hasURLInput))
                 }
+
+                Divider().opacity(0.45)
+                    .padding(.vertical, 2)
+
+                self.heartbeatSubsection
+            }
+        }
+    }
+
+    private var heartbeatSubsection: some View {
+        let configured = self.viewModel.guardStatus.heartbeatConfiguredOnHost
+        let hasURLInput = !self.viewModel.heartbeatURLInput
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty
+        let badgeColor: Color = configured ? .macGuardEmerald : .secondary
+
+        return VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Text(self.l10n.heartbeatSubsectionTitle)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(configured ? self.l10n.webhookConfiguredBadge : self.l10n.heartbeatOptionalBadge)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(badgeColor)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(badgeColor.opacity(0.13), in: Capsule())
+            }
+
+            HStack {
+                Text(self.l10n.heartbeatProviderLabel)
+                    .font(.system(size: 11.5))
+                Spacer()
+                Picker("", selection: self.$viewModel.heartbeatProvider) {
+                    ForEach(HeartbeatProvider.allCases, id: \.self) { provider in
+                        Text(provider.displayName).tag(provider)
+                    }
+                }
+                .labelsHidden()
+                .pickerStyle(.menu)
+                .controlSize(.small)
+                .frame(width: 132, alignment: .trailing)
+            }
+
+            HStack(spacing: 5) {
+                SecureField(
+                    self.viewModel.heartbeatProvider.placeholderURL,
+                    text: self.$viewModel.heartbeatURLInput
+                )
+                .textFieldStyle(.roundedBorder)
+                .controlSize(.small)
+                .font(.system(size: 11))
+
+                Button {
+                    self.viewModel.pasteHeartbeatURLFromClipboard()
+                } label: {
+                    Image(systemName: "doc.on.clipboard")
+                        .font(.system(size: 10.5))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(self.viewModel.isBusy)
+                .help(self.l10n.pasteHeartbeatHelp)
+            }
+
+            Text(self.l10n.heartbeatSecurityHint)
+                .font(.system(size: 9.5))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
+            HStack(spacing: 6) {
+                Button {
+                    Task { await self.viewModel.saveHeartbeat() }
+                } label: {
+                    Text(self.l10n.saveHeartbeatButton)
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.macGuardEmerald)
+                .controlSize(.small)
+                .disabled(self.viewModel.isBusy || !hasURLInput)
+
+                Button {
+                    Task { await self.viewModel.sendTestHeartbeat() }
+                } label: {
+                    Text(self.l10n.testHeartbeatButton)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(self.viewModel.isBusy || (!hasURLInput && !configured))
+                .help(!hasURLInput && configured ? self.l10n.testSavedHeartbeatHelp : "")
+
+                Button(role: .destructive) {
+                    Task { await self.viewModel.clearHeartbeat() }
+                } label: {
+                    Text(self.l10n.clearHeartbeatButton)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(self.viewModel.isBusy || (!configured && !hasURLInput))
             }
         }
     }
@@ -697,6 +851,11 @@ struct SettingsSubView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Text("Webhook: \(GuardService.installedWebhookPath)")
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .foregroundStyle(.tertiary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Text("Heartbeat: \(GuardService.installedHeartbeatPath)")
                         .font(.system(size: 9.5, design: .monospaced))
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)

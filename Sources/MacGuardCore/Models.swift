@@ -271,6 +271,7 @@ public struct DaemonMetric: Identifiable, Codable, Equatable, Sendable {
 public enum RunawayReason: String, Codable, Equatable, Sendable {
     case sustainedHighCPU
     case stuckState
+    case sustainedHighMemory
 }
 
 public struct RunawayProcess: Identifiable, Codable, Equatable, Sendable {
@@ -480,6 +481,14 @@ public struct HostPowerStatus: Codable, Equatable, Sendable {
     public let acPowerNap: Bool?
     public let fileVaultEnabled: Bool?
     public let autoOSUpdateRestart: Bool?
+    /// Live `IOPMrootDomain` `SleepDisabled` flag (`pmset -a disablesleep 1`), allowing MacBooks to stay awake lid-shut without an external display.
+    public let closedDisplaySleepDisabled: Bool
+    /// Whether MacGuard's on-demand `io.github.macguard.clamshell` root safety guard LaunchDaemon is actively loaded.
+    public let closedDisplayGuardLoaded: Bool
+    /// Additional AC-only `pmset -c` hardening flags (`standby`, `autopoweroff`, `ttyskeepawake`, `tcpkeepalive`, `powernap`).
+    public let acHardening: ACPowerHardeningStatus
+    /// Strictly read-only `.info` audit of macOS Remote Login (SSH) and Screen Sharing (VNC).
+    public let remoteAccess: RemoteAccessStatus
 
     public static let unknown = HostPowerStatus(autoRestartOnPowerLoss: nil)
 
@@ -488,7 +497,7 @@ public struct HostPowerStatus: Codable, Equatable, Sendable {
         let diskOK = (self.acDiskSleepMinutes == 0)
         let wompOK = (self.acWakeOnNetwork == true)
         let restartOK = (self.autoRestartOnPowerLoss == nil) || (self.autoRestartOnPowerLoss == true)
-        return sleepOK && diskOK && wompOK && restartOK
+        return sleepOK && diskOK && wompOK && restartOK && self.acHardening.isHardenedFor24x7
     }
 
     public init(
@@ -498,7 +507,11 @@ public struct HostPowerStatus: Codable, Equatable, Sendable {
         acWakeOnNetwork: Bool? = nil,
         acPowerNap: Bool? = nil,
         fileVaultEnabled: Bool? = nil,
-        autoOSUpdateRestart: Bool? = nil
+        autoOSUpdateRestart: Bool? = nil,
+        closedDisplaySleepDisabled: Bool = false,
+        closedDisplayGuardLoaded: Bool = false,
+        acHardening: ACPowerHardeningStatus = .unknown,
+        remoteAccess: RemoteAccessStatus = .unknown
     ) {
         self.autoRestartOnPowerLoss = autoRestartOnPowerLoss
         self.acSleepMinutes = acSleepMinutes
@@ -507,6 +520,10 @@ public struct HostPowerStatus: Codable, Equatable, Sendable {
         self.acPowerNap = acPowerNap
         self.fileVaultEnabled = fileVaultEnabled
         self.autoOSUpdateRestart = autoOSUpdateRestart
+        self.closedDisplaySleepDisabled = closedDisplaySleepDisabled
+        self.closedDisplayGuardLoaded = closedDisplayGuardLoaded
+        self.acHardening = acHardening
+        self.remoteAccess = remoteAccess
     }
 }
 
@@ -523,7 +540,9 @@ public struct GuardStatusSnapshot: Codable, Equatable, Sendable {
     public let config: GuardConfig
     public let hostPower: HostPowerStatus
     public let webhookConfiguredOnHost: Bool
+    public let heartbeatConfiguredOnHost: Bool
     public let apfsLocalSnapshotCount: Int
+    public let artifactAudit: HostArtifactAudit
 
     public static let empty = GuardStatusSnapshot(
         timestamp: Date(),
@@ -538,7 +557,9 @@ public struct GuardStatusSnapshot: Codable, Equatable, Sendable {
         config: .defaults,
         hostPower: .unknown,
         webhookConfiguredOnHost: false,
-        apfsLocalSnapshotCount: 0
+        heartbeatConfiguredOnHost: false,
+        apfsLocalSnapshotCount: 0,
+        artifactAudit: .notInstalled
     )
 
     public func overallHealth(
@@ -565,6 +586,9 @@ public struct GuardStatusSnapshot: Codable, Equatable, Sendable {
             }
         }
         if !self.daemonInstalled || !self.daemonLoaded {
+            return .warning
+        }
+        if self.artifactAudit.hasPermissionAnomaly {
             return .warning
         }
         if self.config.swapWarnMB > 0 && swapUsedMB >= self.config.swapWarnMB {
@@ -595,7 +619,9 @@ public struct GuardStatusSnapshot: Codable, Equatable, Sendable {
         config: GuardConfig,
         hostPower: HostPowerStatus = .unknown,
         webhookConfiguredOnHost: Bool = false,
-        apfsLocalSnapshotCount: Int = 0
+        heartbeatConfiguredOnHost: Bool = false,
+        apfsLocalSnapshotCount: Int = 0,
+        artifactAudit: HostArtifactAudit = .notInstalled
     ) {
         self.timestamp = timestamp
         self.daemonInstalled = daemonInstalled
@@ -609,7 +635,9 @@ public struct GuardStatusSnapshot: Codable, Equatable, Sendable {
         self.config = config
         self.hostPower = hostPower
         self.webhookConfiguredOnHost = webhookConfiguredOnHost
+        self.heartbeatConfiguredOnHost = heartbeatConfiguredOnHost
         self.apfsLocalSnapshotCount = max(0, apfsLocalSnapshotCount)
+        self.artifactAudit = artifactAudit
     }
 }
 

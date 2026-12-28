@@ -44,13 +44,14 @@ MacGuard 静默常驻在 macOS 菜单栏（`LSUIElement`，不占 Dock 栏），
 | --- | --- | --- |
 | **克制的顶栏状态监控** | Braun 风格 `24` 状态标与翡翠绿/橙/红健康 LED，配合等宽数字显示 `CPU%`、可选 `RAM%` 与 `↑↓` 实时网速；零宽度抖动，不占 Dock。 | 普通用户 |
 | **系统、热节流、Uptime 与电池健康** | 每 2 秒基于 Mach/sysctl/IOKit 低开销采样 CPU（用户/系统拆解）、内存、Swap、连续运行时间（`kern.boottime`）、热降频预警，以及 MacBook 专属电池温度/长期满电提醒。 | 普通用户 |
-| **免 Root 防休眠** | 基于原生 `IOPMAssertion` 一键切换「关 / 仅插电 / 常开」，支持允许息屏省电及低电量自动暂停（15% / 20% / 30%）。 | 普通用户 |
-| **7×24 主机就绪度体检** | 独立的 **24×7 主机** 标签页自动检查插电 `pmset` 策略、FileVault 开机解锁风险、系统自动更新重启与守护状态，支持一键应用 7×24 插电防休眠策略（不动电池策略）。 | 应用时管理员授权 |
-| **后台守护清理 & 异常重启通知** | 每 5 分钟静默巡检 `fseventsd`、`mds`、`mds_stores`（含二次复检与冷却期），并在机器意外重启上线后自动推送通知/Webhook（`NOTIFY_ON_BOOT=1`）。 | 安装时管理员授权 |
+| **免 Root 防休眠与合盖防休眠** | 基于原生 `IOPMAssertion` 一键切换「关 / 仅插电 / 常开」，支持息屏省电及低电量自动暂停（15% / 20% / 30%）；MacBook 另提供 **合盖防休眠**（`pmset -a disablesleep 1`），搭配按需 15 秒 root 安全守护，拔电、低电量持续掉电或严重过热时自动恢复正常休眠。 | 普通用户 / 合盖需管理员 |
+| **7×24 主机就绪度与一键 Apply All** | 独立的 **24×7 主机** 标签页自动检查插电 `pmset -c` 深度加固（`sleep`/`disksleep`/`womp`/`standby`/`autopoweroff`/`ttyskeepawake`/`tcpkeepalive`）、后台守护与开机自启、守护脚本 SHA-256 同步与 POSIX 权限审计、系统自动更新重启、MacBook 合盖防休眠、FileVault 与只读 SSH/屏幕共享状态；支持 **一键应用全部 7×24 配置**，单次管理员授权完成全部可执行项（绝不自动修改 FileVault 或远程共享服务）。 | 应用时管理员授权 |
+| **后台守护清理、重启告警与外部心跳** | 每 5 分钟静默巡检 `fseventsd`、`mds`、`mds_stores`（含二次复检与冷却期），支持异常重启上线告警（`NOTIFY_ON_BOOT=1`），并可选配置外部失联心跳（Healthchecks.io / Uptime Kuma / 自定义 HTTPS，`0600` 凭据）。 | 安装/保存时管理员授权 |
 | **全卷磁盘空间 & APFS 快照瘦身** | 监控 `/` 与所有可写外置卷的真实非可清除剩余空间，检测本地 APFS 快照数量并支持一键 `tmutil thinlocalsnapshots` 安全瘦身（不碰用户文件）。 | 瘦身时管理员授权 |
-| **异常进程预警** | 仅在检测到持续高 CPU 或 `stuck` 卡死进程时浮现（平时零视觉干扰），当前用户进程支持安全一键 **结束**。 | 普通用户 |
+| **异常 CPU / 卡死 / 高内存进程预警** | 仅在检测到持续高 CPU、`stuck` 卡死或基于 Darwin `phys_footprint` 的持续高内存泄漏进程时浮现（平时零视觉干扰，`WindowServer` 严格只读），当前用户进程支持安全一键 **结束**，Swap 预警附带脱敏 Top-3 进程归因（不含 `argv`）。 | 普通用户 |
 | **Spotlight 逐卷索引管理** | 逐卷开关本地/外置磁盘 Spotlight 索引、清理/重建索引缓存（`mdutil -E`），对系统盘 `/` 提供内联二次确认防误触。 | 变更时管理员授权 |
 | **远程 Webhook 告警** | 支持 **飞书 / Lark**、**Slack**、**Discord** 与 **通用 JSON**（强制 HTTPS），支持一键剪贴板粘贴与连通性测试（含已保存的 `0600` 宿主机 Webhook）。 | 保存时管理员授权 |
+| **内置只读伴随 CLI** | 随包内置面向 AI Agent 的无界面只读 `macguard-cli`（`MacGuard.app/Contents/MacOS/macguard-cli`），提供 `status`、`doctor`、`version` 与离线 `schema`，支持紧凑单行 JSON（`--json` / `MACGUARD_OUTPUT=json`）、`--pretty`、`--human`、`--fields` 字段投影、`--exit-zero`、`stderr` 结构化错误、OS 字符串清洗与确定性退出码（`0`/`10`/`11`/`2`/`1`）。 | 普通用户 |
 | **中英双语热切换** | 内置「跟随系统 / English / 简体中文」实时热切换，并自动同步后台守护通知与 Webhook 语言（`LANGUAGE=en\|zh`）。 | 普通用户 |
 
 ## 架构与安全设计
@@ -61,6 +62,8 @@ MacGuard 采用纯 Swift Package 结构（`MacGuardCore` 核心库 + `MacGuard` 
 mac-guard/
 ├── Package.swift
 ├── Makefile
+├── AGENTS.md
+├── SKILL.md
 ├── LICENSE
 ├── SECURITY.md
 ├── CHANGELOG.md
@@ -81,16 +84,24 @@ mac-guard/
 │   ├── generate-icon.swift                  # 生成 macOS HIG 图标与多尺寸 AppIcon.icns
 │   └── package-app.sh                       # Release 构建、图标打包、Info.plist、去隔离与签名
 ├── Sources/
-│   ├── MacGuardCore/                        # 纯核心层：系统采样、KeepAwake、Webhook、守护与 Spotlight
+│   ├── MacGuardCore/                        # 纯核心层：采样、KeepAwake、Webhook、心跳、权限/电源审计、守护
 │   │   ├── Models.swift
 │   │   ├── SystemMetricsCollector.swift
 │   │   ├── KeepAwakeController.swift
 │   │   ├── WebhookNotifier.swift
+│   │   ├── HeartbeatSupport.swift
+│   │   ├── HostHardeningAndSync.swift
+│   │   ├── MemoryPressureMonitor.swift
+│   │   ├── HostDiagnostics.swift
 │   │   ├── GuardService.swift
 │   │   └── Resources/
 │   │       ├── macguard-watchdog.sh
 │   │       ├── macguard-watchdog.conf
-│   │       └── io.github.macguard.watchdog.plist
+│   │       ├── io.github.macguard.watchdog.plist
+│   │       ├── macguard-clamshell.sh
+│   │       └── io.github.macguard.clamshell.plist
+│   ├── MacGuardCLI/                         # 无界面只读伴随 CLI（`macguard-cli`）
+│   │   └── MacGuardCLIMain.swift
 │   └── MacGuard/                            # 原生 macOS 13+ SwiftUI MenuBarExtra 界面
 │       ├── MacGuardApp.swift
 │       ├── L10n.swift
@@ -180,8 +191,31 @@ SIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
 | 守护巡检脚本 | `/usr/local/libexec/macguard-watchdog.sh` |
 | 守护策略配置 | `/usr/local/etc/macguard-watchdog.conf` |
 | Webhook 密钥配置（`0600`） | `/usr/local/etc/macguard-watchdog.webhook` |
+| 外部心跳密钥配置（`0600`） | `/usr/local/etc/macguard-watchdog.heartbeat` |
 | LaunchDaemon 描述文件 | `/Library/LaunchDaemons/io.github.macguard.watchdog.plist` |
 | 运行日志 | `/var/log/macguard-watchdog.log` |
+| 内置伴随 CLI | `/Applications/MacGuard.app/Contents/MacOS/macguard-cli` |
+
+如需将伴随 CLI 加入 `PATH`（可选）：
+
+```bash
+ln -sf /Applications/MacGuard.app/Contents/MacOS/macguard-cli /usr/local/bin/macguard
+
+# 默认单行紧凑 JSON（或设置 MACGUARD_OUTPUT=json；--pretty 缩进，--human 强制纯文本）
+macguard status --json
+macguard doctor --json
+macguard version --json
+
+# 离线自描述契约（<5ms，零网络）
+macguard schema
+macguard schema doctor
+
+# --fields 顶层字段投影 + --exit-zero（适配将非零退出码视作失败的 Agent Harness）
+macguard status --json --fields overallHealth,exitCode,memoryPressure,warnings --exit-zero
+macguard doctor --json --fields overallHealth,readinessSummary,warnings,artifactAudit --exit-zero
+```
+
+退出码约定：`0`（健康，或传入 `--exit-zero` 时任意完成探测）、`10`（警告，`stdout` 仍输出完整合法 JSON）、`11`（严重，`stdout` 仍输出完整合法 JSON）、`2`（参数错误或未知 `--fields` 字段，`stderr` 输出单行 JSON 错误）、`1`（内部错误）。AI Agent 接入指南见 [SKILL.md](SKILL.md)。
 
 如需完整清理卸载，打开 **偏好设置 → 守护服务管理** 点击 **卸载守护** 即可。
 

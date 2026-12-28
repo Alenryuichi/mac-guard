@@ -81,6 +81,7 @@ public final class GuardViewModel: ObservableObject {
         static let allowDisplaySleep = "MacGuard.allowDisplaySleep"
         static let stopAwakeBelowBattery = "MacGuard.stopAwakeBelowBattery"
         static let webhookProvider = "MacGuard.webhookProvider"
+        static let heartbeatProvider = "MacGuard.heartbeatProvider"
     }
 
     @Published public var metrics: SystemMetrics = .zero
@@ -180,6 +181,16 @@ public final class GuardViewModel: ObservableObject {
 
     @Published public var webhookURLInput: String = ""
 
+    // MARK: - Heartbeat Editing State (URL intentionally never persisted to UserDefaults)
+
+    @Published public var heartbeatProvider: HeartbeatProvider {
+        didSet {
+            UserDefaults.standard.set(self.heartbeatProvider.rawValue, forKey: DefaultsKey.heartbeatProvider)
+        }
+    }
+
+    @Published public var heartbeatURLInput: String = ""
+
     private let sampler = BackgroundSampler()
     private let tasks = CancellationBag()
     private let keepAwake = KeepAwakeController()
@@ -204,9 +215,13 @@ public final class GuardViewModel: ObservableObject {
         var total = 0
         var passed = 0
 
-        // 1. AC Power sleep/disksleep/womp
+        // 1. AC Power sleep/disksleep/womp + supported AC hardening flags
         total += 1
-        if power.acSleepMinutes == 0 && power.acDiskSleepMinutes == 0 && power.acWakeOnNetwork == true {
+        if power.acSleepMinutes == 0
+            && power.acDiskSleepMinutes == 0
+            && power.acWakeOnNetwork == true
+            && power.acHardening.isHardenedFor24x7
+        {
             passed += 1
         }
         // 2. Desktop Auto-Restart (only counted when hardware supports it)
@@ -219,10 +234,21 @@ public final class GuardViewModel: ObservableObject {
         if self.guardStatus.daemonInstalled && self.guardStatus.daemonLoaded && self.launchAtLogin {
             passed += 1
         }
+        // 3b. Installed Daemon Script Sync & POSIX Audit (only counted when installed & attention needed)
+        if self.guardStatus.artifactAudit.state != .notInstalled && self.guardStatus.artifactAudit.needsAttention {
+            total += 1
+        }
         // 4. Auto macOS update reboot check (FileVault is shown as informational only, never penalized)
         if let autoUpdate = power.autoOSUpdateRestart {
             total += 1
             if !autoUpdate { passed += 1 }
+        }
+        // 5. Closed-Display Mode with safety guard (MacBooks only)
+        if self.metrics.battery.hasBattery {
+            total += 1
+            if power.closedDisplaySleepDisabled && power.closedDisplayGuardLoaded {
+                passed += 1
+            }
         }
         return (passed, total)
     }
@@ -279,6 +305,14 @@ public final class GuardViewModel: ObservableObject {
             self.webhookProvider = savedProvider
         } else {
             self.webhookProvider = .feishu
+        }
+
+        if let rawHBProvider = defaults.string(forKey: DefaultsKey.heartbeatProvider),
+           let savedHBProvider = HeartbeatProvider(rawValue: rawHBProvider)
+        {
+            self.heartbeatProvider = savedHBProvider
+        } else {
+            self.heartbeatProvider = .healthchecks
         }
 
         self.launchAtLogin = Self.readLaunchAtLoginState()
@@ -421,7 +455,9 @@ public final class GuardViewModel: ObservableObject {
                     config: fetched.config,
                     hostPower: self.guardStatus.hostPower,
                     webhookConfiguredOnHost: fetched.webhookConfiguredOnHost,
-                    apfsLocalSnapshotCount: self.guardStatus.apfsLocalSnapshotCount
+                    heartbeatConfiguredOnHost: fetched.heartbeatConfiguredOnHost,
+                    apfsLocalSnapshotCount: self.guardStatus.apfsLocalSnapshotCount,
+                    artifactAudit: fetched.artifactAudit
                 )
             }
 
@@ -501,24 +537,67 @@ public final class GuardViewModel: ObservableObject {
         }
     }
 
+    public func toggleClosedDisplayMode(_ enabled: Bool) async {
+        let l10n = self.l10n
+        if enabled && self.metrics.battery.hasBattery && !self.metrics.battery.isPluggedIn {
+            self.showBanner(l10n.closedDisplayRequiresACError, isError: true)
+            return
+        }
+        let logPath = self.guardStatus.config.logFile
+        await self.performAction(
+            busyMessage: l10n.busyTogglingClosedDisplay(enabled: enabled),
+            successFallback: l10n.successToggledClosedDisplay(enabled: enabled)
+        ) {
+            try await GuardService.shared.setClosedDisplayMode(enabled: enabled, logPath: logPath)
+        }
+    }
+
     public func applyHost24x7ACPowerProfile() async {
         let l10n = self.l10n
-        let includeAutoRestart = self.guardStatus.hostPower.autoRestartOnPowerLoss != nil
+        let power = self.guardStatus.hostPower
+        let includeAutoRestart = power.autoRestartOnPowerLoss != nil
         await self.performAction(
             busyMessage: l10n.busyOptimizingACPower,
             successFallback: l10n.successOptimizedACPower
         ) {
-            try await GuardService.shared.applyHost24x7ACPowerProfile(includeAutoRestart: includeAutoRestart)
+            try await GuardService.shared.applyHost24x7ACPowerProfile(
+                includeAutoRestart: includeAutoRestart,
+                hardenStandby: power.acHardening.needsStandbyHardening,
+                hardenAutoPowerOff: power.acHardening.needsAutoPowerOffHardening,
+                hardenTTYs: power.acHardening.needsTTYsKeepAwakeHardening,
+                hardenTCPKeepAlive: power.acHardening.needsTCPKeepAliveHardening
+            )
         }
     }
 
-    /// Applies all pending actionable 24/7 host readiness items (AC power, Watchdog,
-    /// Auto macOS Update Reboots, and Launch at Login) in a single user action & single admin prompt.
+    public func resyncInstalledDaemons() async {
+        let l10n = self.l10n
+        let audit = self.guardStatus.artifactAudit
+        guard audit.state != .notInstalled && audit.needsAttention else { return }
+        let logPath = self.guardStatus.config.logFile
+        await self.performAction(
+            busyMessage: l10n.busySyncingDaemons,
+            successFallback: l10n.successSyncedDaemons
+        ) {
+            try await GuardService.shared.resyncInstalledDaemons(
+                syncWatchdog: audit.watchdogNeedsSync,
+                syncClamshell: audit.clamshellNeedsSync,
+                repairPermissionsOnly: audit.hasPermissionAnomaly,
+                logPath: logPath
+            )
+        }
+    }
+
+    /// Applies all pending actionable 24/7 host readiness items (AC power & hardening, Watchdog,
+    /// Daemon Script Sync / POSIX repair, Auto macOS Update Reboots, Closed-Display Mode on
+    /// plugged-in MacBooks, and Launch at Login) in a single user action & single admin prompt.
     public func applyAllHost24x7Settings() async {
         guard !self.isBusy, self.hasLoadedGuardStatus else { return }
         let l10n = self.l10n
         let snapshot = self.guardStatus
         let power = snapshot.hostPower
+        let audit = snapshot.artifactAudit
+        let battery = self.metrics.battery
 
         let needACPower = !power.isACPowerOptimizedFor24x7
         let includeAutoRestart = (power.autoRestartOnPowerLoss != nil)
@@ -526,15 +605,23 @@ public final class GuardViewModel: ObservableObject {
             || !snapshot.daemonLoaded
             || snapshot.daemonNeedsUpdate
             || snapshot.legacyDaemonDetected
+        let needResync = audit.state != .notInstalled && audit.needsAttention
         let needDisableAutoUpdate = (power.autoOSUpdateRestart == true)
         let needLoginItem = !self.launchAtLogin
+        let closedDisplayOK = power.closedDisplaySleepDisabled && power.closedDisplayGuardLoaded
+        let needClosedDisplay = battery.hasBattery && !closedDisplayOK
+        let canEnableClosedDisplay = needClosedDisplay && battery.isPluggedIn
+        let closedDisplayBlockedByBattery = needClosedDisplay && !battery.isPluggedIn
 
-        guard needACPower || needDaemon || needDisableAutoUpdate || needLoginItem else {
+        guard needACPower || needDaemon || needResync || needDisableAutoUpdate || canEnableClosedDisplay || needLoginItem else {
+            if closedDisplayBlockedByBattery {
+                self.showBanner(l10n.closedDisplayRequiresACError, isError: true)
+            }
             return
         }
 
-        // If only Login Item is missing, register directly without requesting admin privileges.
-        if !needACPower && !needDaemon && !needDisableAutoUpdate && needLoginItem {
+        // If only Login Item is missing (and no privileged action can run), register directly without admin prompt.
+        if !needACPower && !needDaemon && !needResync && !needDisableAutoUpdate && !canEnableClosedDisplay && needLoginItem {
             self.toggleLaunchAtLogin(true)
             return
         }
@@ -558,9 +645,18 @@ public final class GuardViewModel: ObservableObject {
             let result = try await GuardService.shared.applyAllHost24x7Readiness(
                 applyACPower: needACPower,
                 includeAutoRestart: includeAutoRestart,
+                hardenStandby: power.acHardening.needsStandbyHardening,
+                hardenAutoPowerOff: power.acHardening.needsAutoPowerOffHardening,
+                hardenTTYs: power.acHardening.needsTTYsKeepAwakeHardening,
+                hardenTCPKeepAlive: power.acHardening.needsTCPKeepAliveHardening,
                 installDaemon: needDaemon,
                 config: configToApply,
-                disableAutoUpdate: needDisableAutoUpdate
+                disableAutoUpdate: needDisableAutoUpdate,
+                enableClosedDisplay: canEnableClosedDisplay,
+                resyncInstalledDaemons: needResync,
+                resyncWatchdog: audit.watchdogNeedsSync,
+                resyncClamshell: audit.clamshellNeedsSync,
+                repairPermissionsOnly: audit.hasPermissionAnomaly
             )
             shouldRefresh = true
 
@@ -590,6 +686,10 @@ public final class GuardViewModel: ObservableObject {
                 pendingBanner = (text: l10n.applyAllLoginApprovalBanner, isError: true, duration: 7)
             } else if let loginItemError {
                 pendingBanner = (text: loginItemError, isError: true, duration: 6)
+            } else if closedDisplayBlockedByBattery || result.closedDisplaySkippedUnplugged {
+                pendingBanner = (text: l10n.applyAllClosedDisplayNeedsACBanner, isError: false, duration: 6)
+            } else if result.pmsetExtraFallback {
+                pendingBanner = (text: l10n.applyAllPmsetFallbackBanner, isError: false, duration: 6)
             } else {
                 pendingBanner = (text: l10n.successAppliedAllHostSettings, isError: false, duration: 4)
             }
@@ -785,6 +885,125 @@ public final class GuardViewModel: ObservableObject {
         }
     }
 
+    // MARK: - Heartbeat Actions
+
+    public func pasteHeartbeatURLFromClipboard() {
+        NSApp.activate(ignoringOtherApps: true)
+        guard let pasted = NSPasteboard.general.string(forType: .string)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !pasted.isEmpty
+        else {
+            self.showBanner(self.l10n.clipboardEmptyError, isError: true)
+            return
+        }
+        self.heartbeatURLInput = pasted
+    }
+
+    public func saveHeartbeat() async {
+        guard !self.isBusy else { return }
+        let l10n = self.l10n
+        let raw = self.heartbeatURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else {
+            self.showBanner(l10n.heartbeatEmptyURLError, isError: true)
+            return
+        }
+
+        let validatedURL: URL
+        do {
+            validatedURL = try HeartbeatNotifier.validateURL(raw)
+        } catch {
+            self.showBanner(error.localizedDescription, isError: true)
+            return
+        }
+
+        let settings = HeartbeatSettings(
+            enabled: true,
+            provider: self.heartbeatProvider,
+            url: validatedURL.absoluteString
+        )
+
+        let succeeded = await self.performAction(
+            busyMessage: l10n.busySavingHeartbeat,
+            successFallback: l10n.successSavedHeartbeat
+        ) {
+            try await GuardService.shared.saveHeartbeatSettings(settings)
+        }
+
+        if succeeded {
+            self.heartbeatURLInput = ""
+        }
+    }
+
+    public func clearHeartbeat() async {
+        if !self.guardStatus.heartbeatConfiguredOnHost {
+            self.heartbeatURLInput = ""
+            return
+        }
+        let l10n = self.l10n
+        let succeeded = await self.performAction(
+            busyMessage: l10n.busyClearingHeartbeat,
+            successFallback: l10n.successClearedHeartbeat
+        ) {
+            try await GuardService.shared.clearHeartbeatSettings()
+        }
+
+        if succeeded {
+            self.heartbeatURLInput = ""
+        }
+    }
+
+    public func sendTestHeartbeat() async {
+        guard !self.isBusy else { return }
+        let l10n = self.l10n
+        let raw = self.heartbeatURLInput.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // If input field is empty and a 0600 host heartbeat is already saved, test it via the watchdog script.
+        if raw.isEmpty {
+            guard self.guardStatus.heartbeatConfiguredOnHost else {
+                self.showBanner(l10n.heartbeatEmptyURLError, isError: true)
+                return
+            }
+            let daemonLang = self.effectiveDaemonLanguage
+            await self.performAction(
+                busyMessage: l10n.busyTestingHeartbeat,
+                successFallback: l10n.successTestedHeartbeat
+            ) {
+                try await GuardService.shared.sendTestSavedHeartbeat(language: daemonLang)
+            }
+            return
+        }
+
+        let validatedURL: URL
+        do {
+            validatedURL = try HeartbeatNotifier.validateURL(raw)
+        } catch {
+            self.showBanner(error.localizedDescription, isError: true)
+            return
+        }
+
+        let settings = HeartbeatSettings(
+            enabled: true,
+            provider: self.heartbeatProvider,
+            url: validatedURL.absoluteString
+        )
+
+        self.isBusy = true
+        self.busyMessage = l10n.busyTestingHeartbeat
+        defer {
+            self.isBusy = false
+            self.busyMessage = nil
+        }
+
+        do {
+            try await HeartbeatNotifier.sendTest(settings: settings)
+            self.showBanner(l10n.successTestedHeartbeat, isError: false)
+        } catch GuardActionError.cancelled {
+            return
+        } catch {
+            self.showBanner(error.localizedDescription, isError: true)
+        }
+    }
+
     // MARK: - Spotlight Actions
 
     public func toggleSpotlight(volume: SpotlightVolume, enabled: Bool) async {
@@ -894,10 +1113,11 @@ public final class GuardViewModel: ObservableObject {
     }
 
     public func openLogFile() {
-        let opened = GuardService.shared.openLogFile(logPath: self.guardStatus.config.logFile)
-        if !opened {
+        guard let fileURL = GuardService.shared.existingLogFileURL(logPath: self.guardStatus.config.logFile) else {
             self.showBanner(self.l10n.logFileNotFoundNotice, isError: false)
+            return
         }
+        NSWorkspace.shared.open(fileURL)
     }
 
     // MARK: - Launch at Login

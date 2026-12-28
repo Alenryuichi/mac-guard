@@ -24,6 +24,9 @@ CONFIG_FILE="/usr/local/etc/macguard-watchdog.conf"
 WEBHOOK_FILE="/usr/local/etc/macguard-watchdog.webhook"
 WEBHOOK_PROVIDER=""
 WEBHOOK_URL=""
+HEARTBEAT_FILE="/usr/local/etc/macguard-watchdog.heartbeat"
+HEARTBEAT_PROVIDER=""
+HEARTBEAT_URL=""
 if [ "$(id -u)" -ne 0 ] && [ -n "${MACGUARD_WATCHDOG_CONF:-}" ]; then
   CONFIG_FILE="$MACGUARD_WATCHDOG_CONF"
 fi
@@ -161,10 +164,87 @@ load_webhook_safely() {
 
 load_webhook_safely "$WEBHOOK_FILE"
 
+load_heartbeat_safely() {
+  # Only read root-owned 0600/0400 heartbeat secret file when running as root; refuse symlinks.
+  [ "$(id -u)" -eq 0 ] || return 0
+  local hb="$1"
+  [ -f "$hb" ] && [ ! -L "$hb" ] && [ -r "$hb" ] || return 0
+  [ "$(stat -f%u "$hb" 2>/dev/null || echo -1)" -eq 0 ] || return 0
+  local perms
+  perms="$(stat -f%Lp "$hb" 2>/dev/null || echo "")"
+  case "$perms" in
+    600|400) ;;
+    *) return 0 ;;
+  esac
+
+  local raw_line line key val parsed_provider="" saw_provider=0 parsed_url="" rest host
+  while IFS= read -r raw_line || [ -n "$raw_line" ]; do
+    line="${raw_line%$'\r'}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    [ -z "$line" ] && continue
+    case "$line" in \#*) continue ;; esac
+    case "$line" in *=*) ;; *) continue ;; esac
+
+    key="${line%%=*}"
+    val="${line#*=}"
+    key="${key%"${key##*[![:space:]]}"}"
+    val="${val#"${val%%[![:space:]]*}"}"
+    val="${val%"${val##*[![:space:]]}"}"
+
+    case "$val" in
+      \"*\") val="${val#\"}"; val="${val%\"}" ;;
+      \'*\') val="${val#\'}"; val="${val%\'}" ;;
+    esac
+
+    case "$key" in
+      HEARTBEAT_PROVIDER)
+        saw_provider=1
+        case "$val" in
+          healthchecks|uptime_kuma|custom) parsed_provider="$val" ;;
+          uptimeKuma|uptimekuma) parsed_provider="uptime_kuma" ;;
+          *) parsed_provider="" ;;
+        esac
+        ;;
+      HEARTBEAT_URL)
+        case "$val" in
+          https://*)
+            case "$val" in
+              *[[:space:]]*|*[[:cntrl:]]*|*\"*|*\'*|*\\*) ;;
+              *)
+                rest="${val#https://}"
+                host="${rest%%/*}"
+                host="${host%%\?*}"
+                host="${host%%\#*}"
+                host="${host#*@}"
+                host="${host%%:*}"
+                if [ -n "$host" ]; then
+                  parsed_url="$val"
+                fi
+                ;;
+            esac
+            ;;
+        esac
+        ;;
+    esac
+  done < "$hb"
+
+  if [ "$saw_provider" -eq 0 ]; then
+    parsed_provider="custom"
+  fi
+
+  if [ -n "$parsed_provider" ] && [ -n "$parsed_url" ]; then
+    HEARTBEAT_PROVIDER="$parsed_provider"
+    HEARTBEAT_URL="$parsed_url"
+  fi
+}
+
+load_heartbeat_safely "$HEARTBEAT_FILE"
+
 DRY_RUN=0
 FORCE_NOW=0
 TEST_NOTIFY=0
 TEST_WEBHOOK=0
+TEST_HEARTBEAT=0
 
 while [ "$#" -gt 0 ]; do
   arg="$1"
@@ -173,6 +253,7 @@ while [ "$#" -gt 0 ]; do
     --now) FORCE_NOW=1 ;;
     --test-notify) TEST_NOTIFY=1 ;;
     --test-webhook) TEST_WEBHOOK=1 ;;
+    --test-heartbeat) TEST_HEARTBEAT=1 ;;
     --lang)
       shift
       if [ "$#" -eq 0 ]; then
@@ -201,12 +282,13 @@ while [ "$#" -gt 0 ]; do
       ;;
     -h|--help)
       cat <<'EOF'
-Usage: macguard-watchdog.sh [--dry-run] [--now] [--test-notify] [--test-webhook] [--lang en|zh]
-  --dry-run       Inspect target daemon memory & thresholds without restarting or notifying
-  --now           Bypass recheck delay & cooldown; immediately clean overgrown daemons and report summary
-  --test-notify   Send a test macOS desktop notification and exit
-  --test-webhook  Send a test alert using the root-only 0600 webhook config and exit
-  --lang en|zh    Override output and notification language (default: LANGUAGE from config or en)
+Usage: macguard-watchdog.sh [--dry-run] [--now] [--test-notify] [--test-webhook] [--test-heartbeat] [--lang en|zh]
+  --dry-run         Inspect target daemon memory & thresholds without restarting or notifying
+  --now             Bypass recheck delay & cooldown; immediately clean overgrown daemons and report summary
+  --test-notify     Send a test macOS desktop notification and exit
+  --test-webhook    Send a test alert using the root-only 0600 webhook config and exit
+  --test-heartbeat  Send a test ping using the root-only 0600 heartbeat config and exit
+  --lang en|zh      Override output and notification language (default: LANGUAGE from config or en)
 EOF
       exit 0
       ;;
@@ -251,7 +333,7 @@ log_msg() {
   if [ "$DRY_RUN" -eq 1 ] || [ "$TEST_NOTIFY" -eq 1 ]; then
     printf '%s\n' "$line"
   fi
-  if [ "$DRY_RUN" -eq 0 ] && [ "$TEST_WEBHOOK" -eq 0 ]; then
+  if [ "$DRY_RUN" -eq 0 ] && [ "$TEST_WEBHOOK" -eq 0 ] && [ "$TEST_HEARTBEAT" -eq 0 ]; then
     local log_dir
     log_dir="$(dirname "$LOG_FILE")"
     if [ -w "$log_dir" ] || [ -w "$LOG_FILE" ]; then
@@ -379,6 +461,25 @@ send_webhook() {
   fi
 }
 
+ping_heartbeat_request() {
+  # Pass URL via FD 3 curl config so heartbeat tokens never appear in `ps` argv.
+  # Strictly ping the exact validated URL without provider-specific failure suffixes.
+  /usr/bin/curl --proto =https --proto-redir =https --globoff \
+    --silent --show-error --fail --connect-timeout 3 --max-time 5 \
+    --config /dev/fd/3 3< <(printf 'url = "%s"\n' "$HEARTBEAT_URL") >/dev/null
+}
+
+send_heartbeat() {
+  if [ "$DRY_RUN" -eq 1 ] || [ -z "$HEARTBEAT_URL" ]; then
+    return 0
+  fi
+
+  if ! ping_heartbeat_request 2>/dev/null; then
+    log_msg "WARN: $(t "Heartbeat ping failed (provider=${HEARTBEAT_PROVIDER:-custom})" "心跳上报失败（provider=${HEARTBEAT_PROVIDER:-custom}）")"
+  fi
+  return 0
+}
+
 if [ "$TEST_NOTIFY" -eq 1 ]; then
   send_notification \
     "$(t "MacGuard Watchdog" "MacGuard 自动守护")" \
@@ -404,6 +505,26 @@ if [ "$TEST_WEBHOOK" -eq 1 ]; then
     exit 0
   else
     echo "${err_out:-$(t "Failed to deliver test webhook" "测试 Webhook 发送失败")}" >&2
+    exit 1
+  fi
+fi
+
+if [ "$TEST_HEARTBEAT" -eq 1 ]; then
+  if [ "$(id -u)" -ne 0 ]; then
+    echo "$(t "Administrator privileges are required to test the saved host heartbeat." "测试已保存的宿主机心跳需要管理员权限。")" >&2
+    exit 1
+  fi
+  if [ -z "$HEARTBEAT_URL" ]; then
+    echo "$(t "No valid host heartbeat is configured at $HEARTBEAT_FILE." "宿主机未配置有效的心跳地址（$HEARTBEAT_FILE）。")" >&2
+    exit 1
+  fi
+  hb_provider="${HEARTBEAT_PROVIDER:-custom}"
+  if err_out="$(ping_heartbeat_request 2>&1)"; then
+    printf '%s\n' "$(t "Test heartbeat ping delivered successfully ($hb_provider)" "测试心跳发送成功（$hb_provider）")"
+    exit 0
+  else
+    safe_err="$(MG_SECRET="$HEARTBEAT_URL" MG_ERR="$err_out" /usr/bin/awk 'BEGIN { s = ENVIRON["MG_SECRET"]; e = ENVIRON["MG_ERR"]; if (length(s) > 0) { while ((idx = index(e, s)) > 0) { e = substr(e, 1, idx - 1) "<redacted-url>" substr(e, idx + length(s)) } } print e }')"
+    echo "${safe_err:-$(t "Failed to deliver test heartbeat ping" "测试心跳发送失败")}" >&2
     exit 1
   fi
 fi
@@ -717,13 +838,18 @@ restart_daemon() {
 }
 
 get_top_mem_summary() {
-  top -l 1 -o mem -n 4 -stats pid,mem,command 2>/dev/null | awk '
+  # Uses `top` short executable name only (never `argv`), excluding kernel_task and stripping control chars/paths.
+  /usr/bin/top -l 1 -o mem -n 6 -stats pid,mem,command 2>/dev/null | /usr/bin/awk '
     /^PID[[:space:]]+MEM/ { started=1; next }
     started && NF >= 3 {
       mem = $2
       cmd = $3
       for (i = 4; i <= NF; i++) cmd = cmd " " $i
+      gsub(/[\001-\037\177]/, "", cmd)
+      sub(/^[[:space:]]+/, "", cmd)
       sub(/[[:space:]]+$/, "", cmd)
+      sub(/^.*\//, "", cmd)
+      if (cmd == "" || cmd == "kernel_task") next
       items[++n] = cmd "(" mem ")"
       if (n >= 3) exit
     }
@@ -912,3 +1038,6 @@ if [ "$DISK_WARN_FREE_GB" -gt 0 ]; then
     fi
   done < <(list_local_volume_paths)
 fi
+
+# Optional external dead-man's-switch heartbeat ping (non-fatal on timeout/network failure)
+send_heartbeat

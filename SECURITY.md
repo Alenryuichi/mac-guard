@@ -15,44 +15,62 @@ MacGuard never runs its UI as `root`. Operations are split strictly into two tie
 
 | Tier | Operations | Mechanism |
 | --- | --- | --- |
-| **Standard User (No Admin)** | CPU/RAM/Swap/Network/Disk/Battery telemetry, Uptime, Thermal state, Keep Awake (`IOPMAssertion`), Runaway process detection, ending current-user processes, reading logs, UI preferences | Native Mach / `sysctl` / `IOKit` / `Foundation` APIs |
-| **Explicit Administrator Approval** | Installing/updating/uninstalling LaunchDaemon, saving watchdog policy or Webhook config, toggling/erasing Spotlight (`mdutil`), thinning APFS local snapshots (`tmutil`), applying AC 24×7 `pmset` power settings | Native macOS authorization prompt per user-initiated action |
+| **Standard User (No Admin)** | CPU/RAM/Swap/Network/Disk/Battery telemetry, Uptime, Thermal state, Keep Awake (`IOPMAssertion`), Runaway CPU/stuck/`phys_footprint` high-memory detection, ending current-user processes, read-only POSIX/SHA-256 artifact audit, read-only SSH/Screen Sharing & OS security posture audit, bundled `macguard-cli` (`status` / `doctor`), reading logs, UI preferences | Native Mach / Darwin `proc_pid_rusage` / `sysctl` / `IOKit` / `lstat` / `Foundation` APIs |
+| **Explicit Administrator Approval** | Installing/updating/resyncing/uninstalling LaunchDaemon, saving watchdog policy or Webhook/Heartbeat `0600` secrets, toggling/erasing Spotlight (`mdutil`), thinning APFS local snapshots (`tmutil`), applying AC-only 24×7 `pmset -c` power hardening, enabling Closed-Display Mode | Native macOS authorization prompt per user-initiated action |
 
 ### Key Safety Guarantees
 
-- **No silent termination of user apps**: Watchdog only restarts the three explicitly configured macOS system daemons (`fseventsd`, `mds`, `mds_stores`) after a recheck delay and per-daemon cooldown. User processes are only signaled when you click **End**.
-- **Protected Webhook secrets**:
-  - Webhook URLs must start with `https://`.
-  - Webhook URLs are **never** stored in `UserDefaults`.
-  - Saved webhooks are written exclusively to `/usr/local/etc/macguard-watchdog.webhook` owned by `root:wheel` with mode `0600`.
-  - Background curl delivery passes the URL via a private file descriptor rather than command-line arguments so it is not exposed in `ps`.
+- **No silent termination of user apps**: Watchdog only restarts the three explicitly configured macOS system daemons (`fseventsd`, `mds`, `mds_stores`) after a recheck delay and per-daemon cooldown. Sustained high-memory (`phys_footprint`) alerts and runaway user processes are strictly alert-only (`WindowServer` is always read-only); user processes are only signaled when you click **End**.
+- **No CLI `argv` or secret leakage**: Process memory attribution uses executable basenames only (never `argv`), and read-only audits (`lstat` + CLI `doctor`) never open or read `.webhook` or `.heartbeat` secret files.
+- **Protected Webhook & Heartbeat secrets**:
+  - Webhook and Heartbeat URLs must start with `https://` (no HTTP, no redirects in Swift clients).
+  - Webhook and Heartbeat URLs are **never** stored in `UserDefaults`.
+  - Saved credentials are written exclusively to `/usr/local/etc/macguard-watchdog.webhook` and `/usr/local/etc/macguard-watchdog.heartbeat` owned by `root:wheel` with mode `0600`.
+  - Background curl delivery passes secret URLs via a private file descriptor (`/dev/fd/3`) rather than command-line arguments so tokens are never exposed in `ps`.
+- **Read-only remote reachability & security posture audits**: MacGuard inspects Remote Login (SSH), Screen Sharing (VNC), SIP, Gatekeeper, and Application Firewall strictly via local macOS system tools (`launchctl print`, `csrutil`, `spctl`, `socketfilterfw`) without probing network ports or mutating sharing/security settings.
 - **Zero third-party dependencies**: No external Swift packages, analytics SDKs, crash reporters, or background update telemetry.
 
 ## System Files Created or Modified
 
-When you install the optional background LaunchDaemon, MacGuard manages only these files:
+When you install the optional background LaunchDaemon or enable Closed-Display Mode, MacGuard manages only these files:
 
 - `/Library/LaunchDaemons/io.github.macguard.watchdog.plist`
 - `/usr/local/libexec/macguard-watchdog.sh`
 - `/usr/local/etc/macguard-watchdog.conf`
 - `/usr/local/etc/macguard-watchdog.webhook` (`0600`, only if Webhook alerts are configured)
+- `/usr/local/etc/macguard-watchdog.heartbeat` (`0600`, only if Dead-Man's Switch Heartbeat is configured)
 - `/var/log/macguard-watchdog.log`
 - `/var/run/macguard-watchdog/` (ephemeral runtime state: cooldown timestamps and boot notification marker)
+- `/Library/LaunchDaemons/io.github.macguard.clamshell.plist` (on-demand safety guard, only present while Closed-Display Mode is enabled)
+- `/usr/local/libexec/macguard-clamshell.sh` (only present while Closed-Display Mode is enabled)
+- `/usr/local/bin/macguard` (optional user-created symlink to `/Applications/MacGuard.app/Contents/MacOS/macguard-cli`; removed during uninstall only if it points into `/Applications/MacGuard.app/`)
 
 User UI preferences are stored in standard macOS `UserDefaults` under the bundle identifier `io.github.macguard.app`.
 
 ## Complete Manual Uninstall (CLI)
 
-If you uninstalled `MacGuard.app` directly (without first clicking **Preferences → Daemon Service → Uninstall**), you can remove every host artifact cleanly in one step:
+If you uninstalled `MacGuard.app` directly (without first clicking **Preferences → Daemon Service → Uninstall**), you can remove every host artifact and restore normal sleep cleanly in one step:
 
 ```bash
+sudo pmset -a disablesleep 0 2>/dev/null || true
+sudo launchctl bootout system/io.github.macguard.clamshell 2>/dev/null || true
 sudo launchctl bootout system/io.github.macguard.watchdog 2>/dev/null || true
 sudo rm -f \
+  /Library/LaunchDaemons/io.github.macguard.clamshell.plist \
+  /usr/local/libexec/macguard-clamshell.sh \
   /Library/LaunchDaemons/io.github.macguard.watchdog.plist \
   /usr/local/libexec/macguard-watchdog.sh \
   /usr/local/etc/macguard-watchdog.conf \
   /usr/local/etc/macguard-watchdog.webhook \
-  /var/log/macguard-watchdog.log
+  /usr/local/etc/macguard-watchdog.heartbeat \
+  /var/log/macguard-watchdog.log \
+  /var/log/macguard-clamshell.stdout.log \
+  /var/log/macguard-clamshell.stderr.log
+if [ -L /usr/local/bin/macguard ]; then
+  case "$(readlink /usr/local/bin/macguard)" in
+    /Applications/MacGuard.app/*) sudo rm -f /usr/local/bin/macguard ;;
+  esac
+fi
 sudo rm -rf /var/run/macguard-watchdog /Applications/MacGuard.app
 defaults delete io.github.macguard.app 2>/dev/null || true
 ```

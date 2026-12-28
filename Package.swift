@@ -8,7 +8,8 @@ let package = Package(
     ],
     products: [
         .library(name: "MacGuardCore", targets: ["MacGuardCore"]),
-        .executable(name: "MacGuard", targets: ["MacGuard"])
+        .executable(name: "MacGuard", targets: ["MacGuard"]),
+        .executable(name: "macguard-cli", targets: ["MacGuardCLI"])
     ],
     targets: [
         .target(
@@ -22,6 +23,11 @@ let package = Package(
             name: "MacGuard",
             dependencies: ["MacGuardCore"],
             path: "Sources/MacGuard"
+        ),
+        .executableTarget(
+            name: "MacGuardCLI",
+            dependencies: ["MacGuardCore"],
+            path: "Sources/MacGuardCLI"
         ),
         .testTarget(
             name: "MacGuardTests",

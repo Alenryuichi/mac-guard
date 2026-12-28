@@ -31,6 +31,7 @@ jobs:
         run: |
           bash -n scripts/package-app.sh
           bash -n Sources/MacGuardCore/Resources/macguard-watchdog.sh
+          bash -n Sources/MacGuardCore/Resources/macguard-clamshell.sh
 
       - name: Run Swift unit tests
         run: swift test
@@ -38,11 +39,21 @@ jobs:
       - name: Package Universal MacGuard.app
         run: UNIVERSAL=1 ./scripts/package-app.sh
 
-      - name: Verify Universal binary slices
+      - name: Verify Universal binary slices & bundled CLI
         run: |
           lipo -info build/MacGuard.app/Contents/MacOS/MacGuard
           otool -arch arm64 -l build/MacGuard.app/Contents/MacOS/MacGuard | grep -A3 LC_BUILD_VERSION
           otool -arch x86_64 -l build/MacGuard.app/Contents/MacOS/MacGuard | grep -A3 LC_BUILD_VERSION
+          lipo -info build/MacGuard.app/Contents/MacOS/macguard-cli
+          otool -arch arm64 -l build/MacGuard.app/Contents/MacOS/macguard-cli | grep -A3 LC_BUILD_VERSION
+          otool -arch x86_64 -l build/MacGuard.app/Contents/MacOS/macguard-cli | grep -A3 LC_BUILD_VERSION
+          CLI_LINKAGE="$(otool -L -arch all build/MacGuard.app/Contents/MacOS/macguard-cli)"
+          if grep -q "AppKit.framework" <<< "${CLI_LINKAGE}"; then
+            echo "ERROR: macguard-cli must not link AppKit.framework" >&2
+            exit 1
+          fi
+          build/MacGuard.app/Contents/MacOS/macguard-cli --version
+          build/MacGuard.app/Contents/MacOS/macguard-cli --help >/dev/null
 
       - name: Archive MacGuard.app bundle
         run: |

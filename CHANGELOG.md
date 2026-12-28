@@ -4,6 +4,16 @@ All notable changes to **MacGuard** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] - 2026-12-28
+
+### Added
+- **MacBook Closed-Display Mode & 15s Root Bag-Safety Guard**: Keeps plugged-in MacBooks awake lid-shut without an external display (`pmset -a disablesleep 1`) paired with an on-demand `io.github.macguard.clamshell` root LaunchDaemon that automatically restores normal sleep (`disablesleep 0`) within 15s on AC unplug, critical discharging battery (`<= 15%`), or severe thermal throttling (`CPU_Speed_Limit <= 50%`), integrated into **Apply All 24×7 Settings** and `uninstallDaemon()`.
+- **Daemon Script Version Sync & POSIX Permission Audit**: Compares bundled watchdog and clamshell scripts/plists against installed host paths using CryptoKit SHA-256 and runs a read-only `lstat` POSIX audit (symlink refusal, `root:wheel` ownership, traversable `0755` directories, and metadata-only `0600` checks on `.webhook`/`.heartbeat`). Surfaces a sync/repair row on the **24×7 Host** tab only when installed & drift/anomaly is detected, and integrates atomic resync into **Apply All 24×7 Settings**.
+- **24×7 AC `pmset -c` Hardening & Read-Only Remote Access Audit**: Extends AC-only power readiness with supported `standby 0`, `autopoweroff 0`, `ttyskeepawake 1`, and `tcpkeepalive 1` hardening (graceful per-flag fallback, never touching battery `-b` or `displaysleep`), plus a read-only `.info` audit of Remote Login (SSH) and Screen Sharing (VNC) via `launchctl print`.
+- **Optional Dead-Man's Switch External Heartbeat**: Adds Healthchecks.io, Uptime Kuma, and Custom HTTPS heartbeat pings at the end of every watchdog cycle (`--test-heartbeat` supported), stored strictly in root-only `0600` `/usr/local/etc/macguard-watchdog.heartbeat` and delivered via FD 3 (`--config /dev/fd/3`) with zero `ps` argv exposure.
+- **Darwin `phys_footprint` High-Memory Leak Detection & Swap Attribution**: Detects sustained high-memory processes using `proc_pid_rusage` (`RUSAGE_INFO_V4`) + `kern.memorystatus_vm_pressure_level` (gracefully falling back to RSS on `EPERM` for `WindowServer`), surfaced with a `High Mem` / `高内存` badge (alert-only; never auto-kills user apps or `WindowServer`) and sanitized basename-only top-3 Swap attribution.
+- **Bundled Read-Only Companion CLI (`macguard-cli`)**: Headless Universal (`arm64` + `x86_64`) Agent-Only CLI packaged inside `MacGuard.app/Contents/MacOS/macguard-cli` offering `status`, `doctor`, `version` (`1.1.0`), and offline `schema` with compact single-line JSON by default in JSON mode (`--json` / `MACGUARD_OUTPUT=json`), `--pretty`, `--human`, strict `--fields` top-level projection, `--exit-zero` harness compatibility alongside deterministic exit codes (`0`/`10`/`11`/`2`/`1`), telemetry float rounding, structured `stderr` JSON error envelopes with Damerau-Levenshtein closest-match suggestions, `CLIReadinessCheck.hint` + top-level `warnings[]`, untrusted OS string sanitization (ANSI CSI/OSC, C0/C1, BiDi, Unicode Tags), OS security posture checks, metadata-only artifact inspection, and a Tier-1 `SKILL.md`.
+
 ## [1.0.1] - 2026-12-28
 
 ### Fixed

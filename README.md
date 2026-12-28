@@ -44,13 +44,14 @@ Always-on Macs running builds, Docker, Git worktrees, or 24/7 AI coding agents f
 | --- | --- | --- |
 | **Restrained Menu Bar Telemetry** | Compact Braun-inspired `24` status badge with live health LED + monospaced `CPU%`, optional `RAM%`, and live `↑↓` network speed. Zero width jitter, no Dock icon. | Standard user |
 | **System, Thermal, Uptime & Battery** | 2-second Mach/sysctl/IOKit sampling for CPU (User/Sys), RAM, Swap, system uptime (`kern.boottime`), thermal throttling badge (`ProcessInfo.thermalState`), and MacBook-only battery telemetry (charge, temperature, warm & >24h full-charge alerts). | Standard user |
-| **Rootless Keep Awake** | Instant 3-way toggle (`Off` / `AC` / `Always`) via native `IOPMAssertion`, optional display sleep, and automatic pause below a battery floor (15% / 20% / 30%). | Standard user |
-| **24×7 Host Readiness Audit** | Dedicated **24×7 Host** tab auditing AC `pmset` sleep/disksleep/womp/autorestart, FileVault pre-boot lock awareness, automatic macOS update reboots, and daemon/login readiness—with one-click AC 24×7 power optimization. | Admin on apply |
-| **Daemon Watchdog & Reboot Alerts** | Runs silently every 5 minutes to clean overgrown or `stuck` `fseventsd`, `mds`, and `mds_stores` (with recheck + cooldown), and sends an automatic notification/Webhook after unexpected system reboots (`NOTIFY_ON_BOOT=1`). | Admin on install |
+| **Rootless Keep Awake & Closed-Display Mode** | Instant 3-way toggle (`Off` / `AC` / `Always`) via native `IOPMAssertion`, optional display sleep, battery floor protection (15% / 20% / 30%), plus optional MacBook **Closed-Display Mode** (`pmset -a disablesleep 1`) backed by an on-demand 15s root safety guard that auto-restores sleep on AC unplug, critical battery drain, or severe overheating. | User / Admin for Closed-Display |
+| **24×7 Host Readiness & One-Click Apply All** | Dedicated **24×7 Host** tab auditing AC-only `pmset -c` hardening (`sleep`/`disksleep`/`womp`/`standby`/`autopoweroff`/`ttyskeepawake`/`tcpkeepalive`), watchdog & login item, installed daemon SHA-256 sync & POSIX audit, automatic macOS update reboots, MacBook Closed-Display Mode, FileVault, and read-only SSH/Screen Sharing status — with **Apply All 24×7 Settings** completing all pending actionable items in a single admin prompt (never alters FileVault or remote sharing services). | Admin on apply |
+| **Daemon Watchdog, Reboot Alerts & Heartbeat** | Runs silently every 5 minutes to clean overgrown or `stuck` `fseventsd`, `mds`, and `mds_stores` (with recheck + cooldown), sends post-reboot alerts (`NOTIFY_ON_BOOT=1`), and optionally pings an external dead-man's-switch Heartbeat (Healthchecks.io / Uptime Kuma / Custom HTTPS, `0600` secret). | Admin on install/save |
 | **All-Volume Disk & APFS Snapshots** | Monitors real non-purgeable free space across `/` and all mounted writable external volumes, detects APFS local snapshots (`tmutil`), and offers safe one-click snapshot thinning without touching user files. | Admin on thin |
-| **Runaway Process Alerts** | Surfaces sustained high-CPU or `stuck` processes only when detected (zero UI noise normally), offering a safe one-click **End** action for current-user processes. | Standard user |
+| **Runaway CPU, Stuck & High-Memory Alerts** | Surfaces sustained high-CPU, `stuck`, or Darwin `phys_footprint` high-memory leak processes only when detected (zero UI noise normally; `WindowServer` strictly read-only), offering a safe one-click **End** action for current-user processes and sanitized top-3 Swap attribution (no `argv`). | Standard user |
 | **Per-Volume Spotlight Control** | Toggle Spotlight indexing on every local/external drive, erase/rebuild index caches (`mdutil -E`), and protect `/` with inline confirmation guards. | Admin on change |
 | **Remote Webhook Alerts** | Sends structured alerts to **Feishu / Lark**, **Slack**, **Discord**, or **Generic JSON** webhooks over HTTPS, with one-click clipboard paste and connectivity tests (including saved `0600` host webhooks). | Admin on save |
+| **Bundled Read-Only Companion CLI** | Headless Agent-ready `macguard-cli` bundled inside `MacGuard.app/Contents/MacOS/macguard-cli` (`status`, `doctor`, `version`, offline `schema`), defaulting to compact single-line JSON in JSON mode (`--json` / `MACGUARD_OUTPUT=json`), with `--pretty`, `--human`, `--fields` projection, `--exit-zero`, structured stderr JSON errors, IPI sanitization, and deterministic exit codes (`0`/`10`/`11`/`2`/`1`). | Standard user |
 | **Bilingual UI & Watchdog** | Native English and Simplified Chinese (`Follow System` / `English` / `简体中文`) with live hot-switching and synced daemon notification/webhook language (`LANGUAGE=en\|zh`). | Standard user |
 
 ## Architecture & Security
@@ -61,6 +62,8 @@ MacGuard is structured as a pure Swift Package (`MacGuardCore` library + `MacGua
 mac-guard/
 ├── Package.swift
 ├── Makefile
+├── AGENTS.md
+├── SKILL.md
 ├── LICENSE
 ├── SECURITY.md
 ├── CHANGELOG.md
@@ -81,16 +84,24 @@ mac-guard/
 │   ├── generate-icon.swift                  # Applies macOS HIG squircle mask & builds multi-size AppIcon.icns
 │   └── package-app.sh                       # Release build, icon generation, Info.plist, xattr clean & codesign
 ├── Sources/
-│   ├── MacGuardCore/                        # Pure core: telemetry, KeepAwake, Webhook, LaunchDaemon/Spotlight
+│   ├── MacGuardCore/                        # Pure core: telemetry, KeepAwake, Webhook, Heartbeat, audits, LaunchDaemon
 │   │   ├── Models.swift
 │   │   ├── SystemMetricsCollector.swift
 │   │   ├── KeepAwakeController.swift
 │   │   ├── WebhookNotifier.swift
+│   │   ├── HeartbeatSupport.swift
+│   │   ├── HostHardeningAndSync.swift
+│   │   ├── MemoryPressureMonitor.swift
+│   │   ├── HostDiagnostics.swift
 │   │   ├── GuardService.swift
 │   │   └── Resources/
 │   │       ├── macguard-watchdog.sh
 │   │       ├── macguard-watchdog.conf
-│   │       └── io.github.macguard.watchdog.plist
+│   │       ├── io.github.macguard.watchdog.plist
+│   │       ├── macguard-clamshell.sh
+│   │       └── io.github.macguard.clamshell.plist
+│   ├── MacGuardCLI/                         # Headless read-only companion CLI (`macguard-cli`)
+│   │   └── MacGuardCLIMain.swift
 │   └── MacGuard/                            # Native macOS 13+ SwiftUI MenuBarExtra UI
 │       ├── MacGuardApp.swift
 │       ├── L10n.swift
@@ -180,8 +191,31 @@ When you click **Install Watchdog** inside MacGuard (prompting for macOS adminis
 | Watchdog script | `/usr/local/libexec/macguard-watchdog.sh` |
 | Watchdog policy config | `/usr/local/etc/macguard-watchdog.conf` |
 | Webhook secret config (`0600`) | `/usr/local/etc/macguard-watchdog.webhook` |
+| Heartbeat secret config (`0600`) | `/usr/local/etc/macguard-watchdog.heartbeat` |
 | LaunchDaemon plist | `/Library/LaunchDaemons/io.github.macguard.watchdog.plist` |
 | Runtime log | `/var/log/macguard-watchdog.log` |
+| Bundled companion CLI | `/Applications/MacGuard.app/Contents/MacOS/macguard-cli` |
+
+To expose the companion CLI on your `PATH` (optional):
+
+```bash
+ln -sf /Applications/MacGuard.app/Contents/MacOS/macguard-cli /usr/local/bin/macguard
+
+# Single-line compact JSON (or set MACGUARD_OUTPUT=json; use --pretty for indented JSON, --human for prose)
+macguard status --json
+macguard doctor --json
+macguard version --json
+
+# Offline self-describing contract (<5ms, zero network)
+macguard schema
+macguard schema doctor
+
+# Narrow --fields projection + --exit-zero for strict agent harnesses
+macguard status --json --fields overallHealth,exitCode,memoryPressure,warnings --exit-zero
+macguard doctor --json --fields overallHealth,readinessSummary,warnings,artifactAudit --exit-zero
+```
+
+Exit codes: `0` (healthy, or any completed probe with `--exit-zero`), `10` (warning — stdout still emits valid JSON), `11` (critical — stdout still emits valid JSON), `2` (usage error / unknown `--fields` key, single-line JSON error on `stderr`), `1` (internal error). See [SKILL.md](SKILL.md) for the AI-agent quickstart contract.
 
 To remove everything cleanly, open **Preferences → Daemon Service** and click **Uninstall**.
 

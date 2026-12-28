@@ -162,6 +162,45 @@ public struct L10n: Equatable, Sendable {
     // MARK: - Keep Awake
 
     public var keepAwakeTitle: String { self.tr("防休眠", "Keep Awake") }
+    public var closedDisplayTitle: String { self.tr("合盖防休眠", "Closed-Display") }
+    public var closedDisplayReadinessTitle: String { self.tr("合盖防休眠（无外接屏）", "Closed-Display Mode") }
+    public var closedDisplayActiveTag: String { self.tr("已开启", "On") }
+    public var closedDisplayUnguardedTag: String { self.tr("无安全守护", "Unguarded") }
+    public var closedDisplayActiveGuardedSummary: String {
+        self.tr("无外接屏合盖不休眠 · 拔电/过热自动恢复", "Lid-shut awake · Auto-safe on unplug/overheat")
+    }
+    public var closedDisplayActiveUnguardedSummary: String {
+        self.tr("系统已禁用休眠，未运行安全守护（防装包风险）", "Sleep disabled externally without bag-safety guard")
+    }
+    public var closedDisplayOffPluggedSummary: String {
+        self.tr("无外接屏合盖不断连（仅插电 · 15s 自动保护）", "Stay awake lid-shut (AC only · 15s safety guard)")
+    }
+    public var closedDisplayOffBatterySummary: String {
+        self.tr("请先连接电源再开启（防装包过热）", "Connect AC power to enable (prevents bag overheat)")
+    }
+    public var closedDisplaySettingsHint: String {
+        self.tr(
+            "无外接显示器合盖保持在线（pmset disablesleep）；拔电、低电量掉电或过热 15 秒内自动恢复休眠（需管理员授权）",
+            "Keep MacBook awake with lid shut and no external display (pmset disablesleep). Auto-restores sleep within 15s on unplug, low battery drain, or overheating (requires admin)."
+        )
+    }
+    public var closedDisplayEnableButton: String { self.tr("开启", "Enable") }
+    public var closedDisplayDisableButton: String { self.tr("关闭", "Disable") }
+    public var closedDisplayRequiresACError: String {
+        self.tr("合盖防休眠仅支持插电开启，请先连接电源（避免装包过热）", "Connect AC power before enabling Closed-Display Mode (prevents bag overheating)")
+    }
+    public func busyTogglingClosedDisplay(enabled: Bool) -> String {
+        if enabled {
+            return self.tr("正在开启合盖防休眠并启动安全守护…", "Enabling Closed-Display Mode & safety guard…")
+        }
+        return self.tr("正在关闭合盖防休眠并恢复系统休眠…", "Disabling Closed-Display Mode & restoring sleep…")
+    }
+    public func successToggledClosedDisplay(enabled: Bool) -> String {
+        if enabled {
+            return self.tr("合盖防休眠已开启（拔电或过热 15 秒内自动恢复休眠）", "Closed-Display Mode enabled (auto-restores sleep on unplug/overheat)")
+        }
+        return self.tr("合盖防休眠已关闭，已恢复正常合盖休眠", "Closed-Display Mode disabled; normal lid-close sleep restored")
+    }
 
     public func keepAwakeShortSegment(_ mode: KeepAwakeMode) -> String {
         switch mode {
@@ -233,6 +272,8 @@ public struct L10n: Equatable, Sendable {
             return self.tr("高 CPU", "High CPU")
         case .stuckState:
             return self.tr("卡死", "Stuck")
+        case .sustainedHighMemory:
+            return self.tr("高内存", "High Mem")
         }
     }
 
@@ -367,6 +408,36 @@ public struct L10n: Equatable, Sendable {
     public var clipboardEmptyError: String { self.tr("剪贴板为空，请先复制 Webhook 地址", "Clipboard is empty. Copy a webhook URL first.") }
     public var testSavedWebhookHelp: String {
         self.tr("测试宿主机已保存的 0600 Webhook（需管理员授权）", "Test the saved host webhook in 0600 config (requires admin)")
+    }
+
+    public var heartbeatSubsectionTitle: String { self.tr("外部心跳保活", "Dead-Man's Switch Heartbeat") }
+    public var heartbeatOptionalBadge: String { self.tr("可选", "Optional") }
+    public var heartbeatProviderLabel: String { self.tr("心跳服务", "Service") }
+    public var heartbeatSecurityHint: String {
+        self.tr(
+            "守护每 5 分钟上报一次，建议外部宽限期 ≥ 15 分钟；仅存 root 0600 文件",
+            "Pings every 5 min (recommend ≥ 15m grace period). Stored in root-only 0600 file."
+        )
+    }
+    public var saveHeartbeatButton: String { self.tr("保存心跳", "Save Heartbeat") }
+    public var testHeartbeatButton: String { self.tr("测试心跳", "Test") }
+    public var clearHeartbeatButton: String { self.tr("清除", "Clear") }
+    public var pasteHeartbeatHelp: String { self.tr("从剪贴板粘贴 HTTPS 心跳地址", "Paste HTTPS heartbeat URL from clipboard") }
+    public var testSavedHeartbeatHelp: String {
+        self.tr("测试宿主机已保存的 0600 心跳地址（需管理员授权）", "Test the saved host heartbeat in 0600 config (requires admin)")
+    }
+    public var heartbeatEmptyURLError: String {
+        self.tr("请先输入有效的 HTTPS 心跳地址", "Please enter a valid HTTPS heartbeat URL first")
+    }
+    public var busySavingHeartbeat: String { self.tr("正在保存外部心跳配置…", "Saving heartbeat configuration…") }
+    public var successSavedHeartbeat: String {
+        self.tr("外部心跳已保存至受保护配置文件 (0600)", "Heartbeat saved to protected config (0600)")
+    }
+    public var busyClearingHeartbeat: String { self.tr("正在清除宿主机心跳配置…", "Clearing host heartbeat configuration…") }
+    public var successClearedHeartbeat: String { self.tr("已清除宿主机心跳配置", "Host heartbeat configuration cleared") }
+    public var busyTestingHeartbeat: String { self.tr("正在发送测试心跳…", "Sending test heartbeat ping…") }
+    public var successTestedHeartbeat: String {
+        self.tr("测试心跳上报成功", "Test heartbeat ping succeeded")
     }
 
     public var daemonServiceTitle: String { self.tr("守护服务管理", "Daemon Service") }
@@ -612,8 +683,8 @@ public struct L10n: Equatable, Sendable {
     }
     public var applyAllHostSettingsHelp: String {
         self.tr(
-            "一次授权自动完成全部未就绪项：插电防休眠、安装后台守护、开启开机自启与关闭系统自动更新重启（不修改 FileVault 磁盘加密）",
-            "Applies all pending 24×7 items in one step: AC power policy, watchdog daemon, launch at login, and disabling auto macOS update reboots (FileVault encryption is never altered automatically)."
+            "一次授权自动完成全部未就绪项：插电防休眠与深度待机加固、安装/同步后台守护与权限修复、开启开机自启、关闭系统自动更新重启，以及插电 MacBook 的合盖防休眠与 15 秒安全守护（不修改 FileVault 或远程共享服务）",
+            "Applies all pending 24×7 items in one step: AC power hardening, watchdog install/sync & POSIX repair, launch at login, disabling auto macOS update reboots, and Closed-Display Mode with 15s safety guard on plugged-in MacBooks (never alters FileVault or remote sharing services)."
         )
     }
     public var busyApplyingAllHostSettings: String {
@@ -621,6 +692,18 @@ public struct L10n: Equatable, Sendable {
     }
     public var successAppliedAllHostSettings: String {
         self.tr("已一键完成全部 7×24 主机配置", "All 24×7 host settings applied")
+    }
+    public var applyAllPmsetFallbackBanner: String {
+        self.tr(
+            "核心 7×24 配置已生效（部分可选 pmset 扩展项当前机型不支持，已自动跳过）",
+            "Core 24×7 settings applied (some optional pmset keys are unsupported on this Mac and were skipped)."
+        )
+    }
+    public var applyAllClosedDisplayNeedsACBanner: String {
+        self.tr(
+            "其余 7×24 配置已完成；合盖防休眠需连接电源后开启（防装包过热）",
+            "Other 24×7 settings applied; connect AC power to enable Closed-Display Mode (bag-safe)."
+        )
     }
     public var applyAllAutoUpdateFallbackBanner: String {
         self.tr(
@@ -635,6 +718,42 @@ public struct L10n: Equatable, Sendable {
         )
     }
 
+    public var readinessArtifactAuditLabel: String { self.tr("守护脚本同步与权限", "Daemon Sync & Audit") }
+    public var syncDaemonButton: String { self.tr("同步", "Sync") }
+    public var repairDaemonPermissionsButton: String { self.tr("修复", "Repair") }
+    public var busySyncingDaemons: String { self.tr("正在同步守护脚本并校验权限…", "Syncing daemon scripts & verifying permissions…") }
+    public var successSyncedDaemons: String { self.tr("守护脚本同步与权限校验已完成", "Daemon scripts synced & permissions verified") }
+
+    public func readinessArtifactAuditDetail(_ audit: HostArtifactAudit) -> String {
+        if audit.hasPermissionAnomaly {
+            let count = audit.permissionAnomalies.count
+            return self.tr(
+                "检测到 \(count) 项目录/文件权限或软链异常，建议修复",
+                "\(count) POSIX permission/ownership/symlink anomaly detected"
+            )
+        }
+        let count = max(1, audit.driftedArtifacts.count)
+        return self.tr(
+            "检测到 \(count) 项守护脚本版本更新，建议一键同步",
+            "\(count) installed daemon file(s) differ from bundled version"
+        )
+    }
+
+    public var readinessRemoteAccessLabel: String { self.tr("远程访问（只读状态）", "Remote Access (Info)") }
+
+    public func readinessRemoteAccessDetail(_ remote: RemoteAccessStatus) -> String {
+        func stateLabel(_ value: Bool?) -> String {
+            switch value {
+            case .some(true): return self.tr("已开", "On")
+            case .some(false): return self.tr("已关", "Off")
+            case .none: return self.tr("未知", "Unknown")
+            }
+        }
+        let ssh = stateLabel(remote.sshRemoteLoginEnabled)
+        let vnc = stateLabel(remote.screenSharingEnabled)
+        return self.tr("SSH \(ssh) · 屏幕共享 \(vnc)", "SSH \(ssh) · Screen Sharing \(vnc)")
+    }
+
     public func readinessACPowerDetail(_ power: HostPowerStatus) -> String {
         var issues: [String] = []
         if let sleep = power.acSleepMinutes, sleep > 0 {
@@ -645,6 +764,18 @@ public struct L10n: Equatable, Sendable {
         }
         if power.acWakeOnNetwork == false {
             issues.append(self.tr("网络唤醒已关", "Wake on LAN off"))
+        }
+        if power.acHardening.needsStandbyHardening {
+            issues.append(self.tr("深度待机已开", "Standby on"))
+        }
+        if power.acHardening.needsAutoPowerOffHardening {
+            issues.append(self.tr("自动断电已开", "AutoPowerOff on"))
+        }
+        if power.acHardening.needsTTYsKeepAwakeHardening {
+            issues.append(self.tr("SSH 防休眠已关", "TTY awake off"))
+        }
+        if power.acHardening.needsTCPKeepAliveHardening {
+            issues.append(self.tr("TCP 保活已关", "TCP keepalive off"))
         }
         if issues.isEmpty {
             return power.acSleepMinutes == nil ? self.readinessUnknown : self.readinessACPowerOK
